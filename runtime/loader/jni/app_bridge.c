@@ -17,6 +17,7 @@
  * implementing these getters is what connects the engine to EGL/Wayland.
  */
 #define _GNU_SOURCE
+#include "anw_contract.h"
 #include "fake_jvm.h"
 
 #include <arpa/inet.h>
@@ -345,7 +346,11 @@ static int known_i(const char *name, jint *out) {
 static int known_f(const char *name, jfloat *out) {
     if (!strcmp(name, "dpiScale")) {
         const char *v = getenv("PBX_DPI_SCALE");
-        *out = v ? (jfloat)atof(v) : 2.0f;
+        float base = v ? (float)atof(v) : 2.0f;
+        /* Fold in the compositor's buffer scale: the engine lays its UI out in
+         * viewport pixels / dpiScale, so multiplying the density by the scale
+         * keeps the logical UI size constant across HiDPI outputs. */
+        *out = (jfloat)(base * pbx_anw_buffer_scale());
         return 1;
     }
     return 0;

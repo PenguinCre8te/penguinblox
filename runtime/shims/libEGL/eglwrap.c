@@ -228,7 +228,21 @@ EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read,
 EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface surf, EGLint attr,
                            EGLint *val) {
     if (!p_eglQuerySurface) return 0;
-    return p_eglQuerySurface(dpy, surf, attr, val);
+    EGLBoolean r = p_eglQuerySurface(dpy, surf, attr, val);
+    /* EGL_WIDTH (0x3057) / EGL_HEIGHT (0x3056): log when the engine sees a new
+     * surface size, so a resize can be told apart from "engine never asked". */
+    if ((attr == 0x3057 || attr == 0x3056) && getenv("PBX_TRACE_ANW")) {
+        static EGLint last_w, last_h;
+        static long n;
+        n++;
+        EGLint v = val ? *val : -1;
+        EGLint *last = (attr == 0x3057) ? &last_w : &last_h;
+        if (n <= 8 || *last != v)
+            fprintf(stderr, "[EGL] querySurface %s -> %d (call #%ld)\n",
+                    attr == 0x3057 ? "W" : "H", v, n);
+        *last = v;
+    }
+    return r;
 }
 
 /* Optional in-process frame capture: with PBX_DUMP_FRAME=/path/frame.ppm the
@@ -416,8 +430,12 @@ static void my_glDrawArrays(unsigned mode, int first, int count) {
     if (rp_glDrawArrays) rp_glDrawArrays(mode, first, count);
 }
 static void my_glViewport(int x, int y, int w, int h) {
-    if (g_n_viewport++ < 4)
+    static int lw, lh;
+    if (g_n_viewport++ < 4 || w != lw || h != lh) {
         fprintf(stderr, "[GL] glViewport(%d,%d,%d,%d)\n", x, y, w, h);
+        lw = w;
+        lh = h;
+    }
     if (rp_glViewport) rp_glViewport(x, y, w, h);
 }
 

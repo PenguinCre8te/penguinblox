@@ -20,6 +20,7 @@
 volatile int pbx_want_quit = 0;
 
 int pbx_bootstrap(void *handle, int level, const char *version);
+int pbx_bootstrap_notify_surface(void *handle);
 
 static void on_fatal(int sig) {
     void *frames[64];
@@ -214,8 +215,12 @@ int main(int argc, char **argv) {
     const char *ja = getenv("PBX_JOIN_AT");
     if (ja && *ja) join_at = atof(ja);
     while (!pbx_want_quit) {
-        if (display->dispatch(display, 8))
+        if (display->dispatch(display, 8)) {
             pbx_input_set_viewport(display->width, display->height);
+            /* The engine caches the surface geometry at handoff time; re-issue
+             * the surface update so the renderer picks up the new size. */
+            pbx_bootstrap_notify_surface(handle);
+        }
         pbx_input_auto_tap_tick((int)tick);
         if ((++tick % 60) == 0) {
             clock_gettime(CLOCK_MONOTONIC, &t_now);

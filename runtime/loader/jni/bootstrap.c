@@ -641,3 +641,41 @@ int pbx_bootstrap(void *handle, int level, const char *version) {
     }
     return 0;
 }
+
+/* ---- surface (re)notification on window resize ---------------------------
+ *
+ * The engine caches the surface geometry: it calls ANativeWindow_getWidth/Height
+ * and eglQuerySurface(EGL_WIDTH/HEIGHT) exactly once, when the Java app shell
+ * hands it the Surface (nativeAppBridgeV2UpdateSurface*WithPlatformParams). After
+ * a compositor-driven resize the cached size is stale, so the renderer keeps its
+ * old viewport/FBOs and the freshly grown buffer shows stale rows.
+ *
+ * The Java activity re-runs that same surface handoff from its
+ * SurfaceHolder.Callback.surfaceChanged, so re-issuing the call with the same
+ * (fake) Surface — whose ANativeWindow now reports the new size — is the
+ * faithful equivalent. Costs a few microseconds and only runs on resize. */
+int pbx_bootstrap_notify_surface(void *handle) {
+    if (!handle) return -1;
+    JNIEnv *env = pbx_jni_env();
+    jclass gl = boot_class(env, "com/roblox/engine/jni/NativeGLInterface");
+    if (!gl) return -1;
+
+    typedef void (*Fn)(JNIEnv *, jclass, jobject, jobject);
+    /* Prefer the Game variant while a game is running: that is the surface the
+     * renderer is actually drawing into after a join. */
+    int in_game = pbx_join_armed();
+    const char *name = in_game
+        ? "Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2UpdateSurfaceGameWithPlatformParams"
+        : "Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2UpdateSurfaceAppWithPlatformParams";
+    Fn fn = (Fn)req_sym(handle, name, 1);
+    if (!fn) return -1;
+
+    jobject surface = pbx_app_surface();
+    jobject pp = (jobject)pbx_obj_new("com/roblox/engine/jni/model/PlatformParams");
+    fn(env, gl, surface, pp);
+    if ((*env)->ExceptionCheck(env)) {
+        fprintf(stderr, "[boot] exception after resize surface update\n");
+        (*env)->ExceptionClear(env);
+    }
+    return 0;
+}

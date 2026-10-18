@@ -25,6 +25,13 @@ void pbx_anw_bind(void *egl_native, int width, int height);
 void pbx_anw_resize(int width, int height);
 void pbx_anw_get_singleton(PbxWindow **out_window);
 
+/* Buffer scale (physical pixels per logical pixel) negotiated with the
+ * compositor. The engine's density (PlatformParams.dpiScale) is reported as
+ * baseDensity * bufferScale so its UI keeps a constant logical size on HiDPI
+ * displays; input stays a plain logical -> engine-units mapping. */
+void pbx_anw_set_buffer_scale(float scale);
+float pbx_anw_buffer_scale(void);
+
 /* The display-server connection (wl_display* / X11 Display*) the window was
  * created on. Mesa's EGL must be initialized on the *same* connection, else
  * libwayland aborts with "Proxy and queue point to different wl_displays". */

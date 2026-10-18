@@ -33,6 +33,8 @@ copy with neutralised version references is what actually gets loaded.
 | P5 | Engine HTTP (DNS + trust store) | done — see *Engine HTTP* |
 | P6 | Lua app bring-up: login + **home page** | done — see *Logging in* |
 | P7 | **Join a game** from the loader (`./pbx join`) | done — see *Joining a game* |
+| P8 | Real desktop window: titlebar, resize, HiDPI scaling | done — see *Window & scaling* |
+| P9 | WebView (internal or external browser) | next |
 
 `./pbx run` boots the engine through the full bring-up sequence: the window
 appears, the app shell starts, the DataModel loads
@@ -98,8 +100,9 @@ the APKMirror release page for a fresh key, then from `$PBX_APK_URL`.
    jni/app_bridge.c app-shell Java objects/fields         shims/libmediandk|OpenMAXAL
    jni/join.c       StartGameParams + join trigger
    jni/input.c      window events -> engine input natives
-   window/wayland.c xdg-shell + wl_seat + wl_egl_window   compat_gen (symlinks)
-   window/x11.c     X11 fallback, window
+   window/wayland.c xdg-shell + xdg-decoration + wl_seat + wl_egl_window
+                    + fractional-scale/viewporter   compat_gen (symlinks)
+   window/x11.c     X11 fallback: WM hints + pointer/key events
 ```
 
 Bring-up sequence (`jni/bootstrap.c`, gated by `PBX_BOOT_LEVEL`):
@@ -142,9 +145,11 @@ touch handler (`Lmk/e;->onTouch`) rewrites them into the engine's own input
 states before calling the natives, and it divides every coordinate by the
 display density. Both facts are reproduced by the loader:
 
-* **Coordinates** are window pixels divided by the reported density
+* **Coordinates** are surface-local pixels divided by the reported density
   (`PBX_DPI_SCALE`, default `2.0`), so with a 1280×720 window the engine sees a
-  640×360 logical space. Override with `PBX_INPUT_SCALE`.
+  640×360 logical space. Override with `PBX_INPUT_SCALE`. On a scaled display
+  the density the engine is told already includes the compositor's buffer scale
+  (see *Window & scaling*), so this mapping is unaffected by HiDPI.
 * **Actions**: `ACTION_DOWN` → `0` (*Begin*), `ACTION_MOVE` → `1` (*Change*),
   `ACTION_UP` → `2` (*End*), `ACTION_CANCEL` → `3`. Sending the raw MotionEvent
   codes leaves GUI buttons latched (a press looks like *Begin* + *Change*).
@@ -154,6 +159,47 @@ display density. Both facts are reproduced by the loader:
 reports `isTouchDevice=1`), `mouse`, or `both`. Keyboard events are off unless
 `PBX_INPUT_KEYS=1` is set. `PBX_TRACE_INPUT=1` logs every translated event
 along with the engine's input-context state.
+
+## Window & scaling
+
+The loader's window is a normal decorated desktop toplevel, not a bare surface.
+
+* **Wayland** (`runtime/loader/window/wayland.c`): on top of `xdg-shell` the
+  loader binds `zxdg_decoration_manager_v1` and asks for **server-side
+  decorations**, so KWin/GNOME draw a real titlebar with close/minimise/
+  maximise, drag and edge-resize (the loader logs the negotiated mode:
+  `[wayland] decoration mode: server-side`). A minimum content size of 320×240
+  is advertised so the window cannot collapse.
+* **X11** (`runtime/loader/window/x11.c`, used under Xwayland or a real X
+  session): the window is created undecorated-by-us and the WM decorates it, with
+  `WM_CLASS`, `_NET_WM_NAME`, `_NET_WM_PID` and `WM_NORMAL_HINTS` (min size)
+  published so it gets a titlebar, taskbar entry and sane resizing.
+
+**Resizing.** The engine caches the surface geometry — it calls
+`ANativeWindow_getWidth/Height` and `eglQuerySurface(EGL_WIDTH/HEIGHT)` exactly
+once, when the app shell hands it the `Surface`. A compositor-driven resize
+therefore leaves it rendering its old layout into the new buffer (visible as
+stale bands). On every size change the loader re-issues
+`NativeGLInterface.nativeAppBridgeV2UpdateSurfaceAppWithPlatformParams` (the
+`Game` variant while a join is active) with the same `Surface`, which is exactly
+what the real activity's `SurfaceHolder.Callback.surfaceChanged` path does: the
+engine re-reads the geometry, re-lays-out and redraws at the new size.
+
+**Scaling.** The buffer scale is negotiated, not guessed:
+
+* `wl_surface.preferred_buffer_scale` (integer, `wl_compositor` v6) and
+  `wp_fractional_scale_manager_v1.preferred_scale` (120ths, with
+  `wp_viewporter` mapping the buffer back to the logical size) are both handled;
+  the EGL buffer is rendered at `logical × scale`.
+* The density handed to the engine (`PlatformParams.dpiScale`) is
+  `PBX_DPI_SCALE × bufferScale`, so the engine's logical UI size stays constant
+  on a HiDPI output while the render happens at native resolution. Input
+  therefore stays a plain `1/PBX_DPI_SCALE` mapping (no per-scale input fudge).
+
+`PBX_TEST_SCALE=<s>` locks the buffer scale to `s` so the HiDPI path can be
+exercised on a scale-1 desktop, and `PBX_TEST_RESIZE="<sec>:fullscreen"` (or
+`"<sec>:<W>x<H>"`) forces a resize without a mouse. `PBX_TRACE_ANW=1` logs the
+geometry handoff.
 
 ## Engine HTTP
 
@@ -365,10 +411,13 @@ Input:
 | Variable | Default | Meaning |
 |---|---|---|
 | `PBX_INPUT_MODE` | `touch` | `touch` \| `mouse` \| `both` |
-| `PBX_INPUT_SCALE` | `1/PBX_DPI_SCALE` | window px → logical unit multiplier |
+| `PBX_INPUT_SCALE` | `1/PBX_DPI_SCALE` | surface px → logical unit multiplier |
 | `PBX_ACTION_MAP` | (see above) | override MotionEvent → engine-state mapping |
 | `PBX_INPUT_KEYS` | off | forward keyboard events |
 | `PBX_AUTO_TAP` | unset | `"x,y@t[;x,y@t…]"` — synthetic taps in **window pixels** at `t` seconds (max 4) |
+| `PBX_TEST_SCALE` | unset | lock the buffer scale (test the HiDPI path on a scale-1 desktop) |
+| `PBX_TEST_RESIZE` | unset | `"<sec>:fullscreen"` \| `"<sec>:<W>x<H>"` — force a resize without a mouse |
+| `PBX_TRACE_ANW` | off | log `ANativeWindow`/`eglQuerySurface` geometry handoffs |
 
 Diagnostics and test harnesses:
 
@@ -431,6 +480,9 @@ The offsets are per engine build; re-run the tool after changing
 | App shows the "Roblox no longer supports Android 6 and 7" takeover | the engine read a `DeviceStaticParams.osVersion` below `26`; check `PBX_OS_VERSION` is a numeric API level (default `34`), not a release name |
 | Window appears but does nothing | check `[loader] … boot_level=` — anything below 5 stops before the render view; `PBX_BOOT_LEVEL=5` (the default for `./pbx run`) |
 | Clicks do nothing | check `PBX_INPUT_MODE` matches the device model and that `PBX_INPUT_SCALE` has not been overridden (1.0 makes every hit-test miss) |
+| Window has no titlebar | the compositor refused server-side decorations — check the `[wayland] decoration mode:` line; on X11 confirm `WM_CLASS`/`WM_NORMAL_HINTS` are set (the WM decides) |
+| After resizing, the UI is stretched/torn/stale | the resize notification did not reach the engine — check `[wayland] resize ->` followed by a fresh `eglQuerySurface` under `PBX_TRACE_ANW=1` (*Window & scaling*) |
+| UI is blurry on a HiDPI display | the buffer scale was not negotiated; `PBX_TEST_SCALE=1.5 Wayland run` shows what a scaled render looks like, and the `[wayland] window ready … (scale …)` line reports what was negotiated |
 | Button stays latched after a click | the action codes are wrong; re-check the MotionEvent → engine-state mapping against the current APK |
 | Something crashed in the allocator / `sysconf` / TLS | re-run with `PBX_DEBUG_MMAP=1 PBX_DEBUG_SYSCONF=1 PBX_DEBUG_TLS=1` — the interposers log their inputs |
 | Need to see what the engine is doing | tail `workspace/data/files/appData/logs/*_last.log`; it is the engine's own log, not stderr |

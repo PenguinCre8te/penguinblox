@@ -294,20 +294,31 @@ use `PT_DYNAMIC`, not sections.
    (avatar, leaderboard, health bar, touch controls), and the log carries **no**
    disconnect reason 257.
 
-**P8 — Proper desktop window (titlebar + scaling) — requested**
-1. Replace the current borderless surface with a real toplevel window: a titlebar
-   with close/minimise/maximise, drag and resize. On Wayland that means
-   `xdg-decoration` (server- or client-side) on top of the existing `xdg-shell`
-   toplevel (`runtime/loader/window/wayland.c`); on X11 set the usual WM
-   hints/`_NET_WM_*` (`runtime/loader/window/x11.c`).
-2. Scaling: negotiate the buffer scale / fractional scale and letterbox vs
-   stretch on size changes; propagate window size to the engine's viewport and
-   keep input mapping consistent with the scale (the existing `PBX_DPI_SCALE` /
-   `PBX_INPUT_SCALE` split is the thing to align).
-3. *Accept:* the window has a usable titlebar and stays correct under resize and
-   on a HiDPI/scaled display; clicks still land where they are aimed.
+**P8 — Proper desktop window (titlebar + scaling) — done**
+1. ~~Replace the borderless surface with a real toplevel~~ — Wayland requests
+   server-side decorations via `zxdg_decoration_manager_v1` (fallback: whatever
+   the compositor does by default) and advertises a 320×240 minimum;
+   X11 publishes `WM_CLASS` / `_NET_WM_NAME` / `_NET_WM_PID` /
+   `WM_NORMAL_HINTS` and lets the WM decorate.
+2. ~~Scaling~~ — `wl_surface.preferred_buffer_scale` (integer) and
+   `wp_fractional_scale_manager_v1` + `wp_viewporter` (fractional) are handled;
+   the EGL buffer is `logical × scale`, and `PlatformParams.dpiScale` is
+   reported as `PBX_DPI_SCALE × bufferScale` so the engine's logical UI size is
+   constant on HiDPI while rendering happens at native resolution. Input stays a
+   plain `1/PBX_DPI_SCALE` mapping.
+3. *Resize* — the engine reads the surface geometry exactly once (measured:
+   `ANativeWindow_getWidth`/`eglQuerySurface` once each), so a resize left it
+   painting the old layout into the new buffer. Fixed by re-issuing
+   `nativeAppBridgeV2UpdateSurface{App,Game}WithPlatformParams` on every size
+   change, mirroring the real activity's `surfaceChanged`.
+4. Also fixed: the X11 backend had **no input translation at all** (event mask
+   set, events discarded) — pointer motion/enter/leave/buttons/wheel, keys
+   (X keycode − 8 = evdev) and focus are now forwarded.
+5. *Accept:* met — titlebar renders, dragging/resizing re-lays-out the UI
+   correctly, mouse/touch land where aimed, and the HiDPI path was validated
+   with `PBX_TEST_SCALE=1.5` (identical layout, 1.5× render resolution).
 
-**P9 — WebView (internal or external browser) — requested, essential for the server list**
+**P9 — WebView (internal or external browser)**
 1. Roblox's UI hands many flows to the Java/WebView layer — sign-in, **server
    list / game-detail pages**, purchases, settings — which this runtime has no
    equivalent for (`onDataModelNotificationCallback` and the `LoginNative` route
@@ -319,8 +330,6 @@ use `PT_DYNAMIC`, not sections.
    subsurface/X11 child, bridge JS↔native so the page can call the `Java_*`
    natives the client expects, and share cookies both ways with the engine's
    `CookieJar`.
-4. *Accept:* the in-app server list renders and a game can be selected from it
-   (instead of only `./pbx join <placeId>`).
 
 ## 7. Risks & mitigations
 

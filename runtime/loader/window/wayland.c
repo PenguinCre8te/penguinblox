@@ -6,17 +6,26 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
 #include <wayland-egl.h>
 
 #include "xdg-shell-client-protocol.h"
+#include "xdg-decoration-unstable-v1-client-protocol.h"
+#include "viewporter-client-protocol.h"
+#include "fractional-scale-v1-client-protocol.h"
+#include <math.h>
 
 typedef struct {
+    PbxWindowBackend *self;   /* back-pointer for size updates */
     struct wl_display *dpy;
     struct wl_registry *reg;
     struct wl_compositor *compositor;
     struct xdg_wm_base *wm_base;
+    struct zxdg_decoration_manager_v1 *deco_mgr;
+    struct wp_viewporter *viewporter;
+    struct wp_fractional_scale_manager_v1 *frac_mgr;
     struct wl_seat *seat;
     struct wl_pointer *pointer;
     struct wl_keyboard *keyboard;
@@ -24,17 +33,37 @@ typedef struct {
     struct wl_surface *surface;
     struct xdg_surface *xdg_surface;
     struct xdg_toplevel *toplevel;
+    struct zxdg_toplevel_decoration_v1 *deco;
+    struct wp_viewport *viewport;
+    struct wp_fractional_scale_v1 *frac;
     struct wl_egl_window *egl_win;
     int configured;
     int closed;
-    int pending_w, pending_h;
+    int pending_w, pending_h;   /* pending logical (surface-local) size */
     /* current pointer state */
     float px, py;
     int p_pressed;
     int p_in_surface;
     int f_mods;
-    float scale;
+    /* scaling: the EGL buffer is logical * buf_scale; input coordinates arrive
+     * in logical surface units and are multiplied by in_scale to match the
+     * engine's (physical / density) convention. */
+    float dpi;          /* PBX_DPI_SCALE, default 2.0 */
+    float in_scale;     /* incoming logical px -> engine units */
+    float in_scale_override; /* PBX_INPUT_SCALE (0 = derive from dpi) */
+    float buf_scale;    /* effective buffer scale (logical -> buffer px) */
+    float frac_scale;   /* fractional-scale preferred (0 = unset) */
+    int32_t int_scale;  /* wl_surface preferred_buffer_scale, default 1 */
+    int scale_locked;   /* PBX_TEST_SCALE override: ignore compositor hints */
+    int logical_w, logical_h;
+    /* PBX_TEST_RESIZE="<sec>:<W>x<H>": force a compositor-driven resize for
+     * testing the resize path without a mouse. Debug hook only. */
+    double t0;
+    double dbg_resize_at;
+    int dbg_w, dbg_h, dbg_done;
 } WlPriv;
+
+static void apply_scale(WlPriv *p);
 
 static uint32_t bind_version(uint32_t advertised, const struct wl_interface *known) {
     return advertised < (uint32_t)known->version ? advertised : (uint32_t)known->version;
@@ -69,8 +98,8 @@ static void pointer_enter(void *data, struct wl_pointer *ptr, uint32_t serial,
     WlPriv *p = data;
     if (surf != p->surface) return;
     p->p_in_surface = 1;
-    p->px = (float)wl_fixed_to_double(sx) * p->scale;
-    p->py = (float)wl_fixed_to_double(sy) * p->scale;
+    p->px = (float)wl_fixed_to_double(sx) * p->in_scale;
+    p->py = (float)wl_fixed_to_double(sy) * p->in_scale;
     trace_ev("pointer.enter", p->px, p->py, 0, 0, 0, 0);
     pbx_input_emit(&(PbxInputEvent){.kind = PBX_EV_POINTER_ENTER, .x = p->px, .y = p->py});
 }
@@ -89,8 +118,8 @@ static void pointer_motion(void *data, struct wl_pointer *ptr, uint32_t time,
                            wl_fixed_t sx, wl_fixed_t sy) {
     (void)ptr; (void)time;
     WlPriv *p = data;
-    float nx = (float)wl_fixed_to_double(sx) * p->scale;
-    float ny = (float)wl_fixed_to_double(sy) * p->scale;
+    float nx = (float)wl_fixed_to_double(sx) * p->in_scale;
+    float ny = (float)wl_fixed_to_double(sy) * p->in_scale;
     float dx = nx - p->px, dy = ny - p->py;
     p->px = nx; p->py = ny;
     trace_ev("pointer.motion", nx, ny, dx, dy, 0, p->p_pressed);
@@ -162,8 +191,8 @@ static void touch_down(void *data, struct wl_touch *t, uint32_t serial, uint32_t
     (void)t; (void)serial; (void)time;
     WlPriv *p = data;
     if (surf && surf != p->surface) return;
-    float fx = (float)wl_fixed_to_double(x) * p->scale;
-    float fy = (float)wl_fixed_to_double(y) * p->scale;
+    float fx = (float)wl_fixed_to_double(x) * p->in_scale;
+    float fy = (float)wl_fixed_to_double(y) * p->in_scale;
     trace_ev("touch.down", fx, fy, 0, 0, id, 0);
     pbx_input_emit(&(PbxInputEvent){.kind = PBX_EV_TOUCH, .action = PBX_ACT_DOWN,
                                     .x = fx, .y = fy, .pointer_id = id});
@@ -181,8 +210,8 @@ static void touch_motion(void *data, struct wl_touch *t, uint32_t time, int32_t 
                          wl_fixed_t x, wl_fixed_t y) {
     (void)t; (void)time;
     WlPriv *p = data;
-    float fx = (float)wl_fixed_to_double(x) * p->scale;
-    float fy = (float)wl_fixed_to_double(y) * p->scale;
+    float fx = (float)wl_fixed_to_double(x) * p->in_scale;
+    float fy = (float)wl_fixed_to_double(y) * p->in_scale;
     trace_ev("touch.motion", fx, fy, 0, 0, id, 0);
     pbx_input_emit(&(PbxInputEvent){.kind = PBX_EV_TOUCH, .action = PBX_ACT_MOVE,
                                     .x = fx, .y = fy, .pointer_id = id});
@@ -308,6 +337,91 @@ static const struct wl_seat_listener seat_listener = {
     .name = seat_name,
 };
 
+/* ---- scaling --------------------------------------------------------------
+ * The compositor says how many physical pixels one logical pixel maps to:
+ * wl_surface.preferred_buffer_scale (integer, wl_compositor v6) and/or
+ * wp_fractional_scale_v1.preferred_scale (120ths). We render the EGL buffer at
+ * logical*scale and, for fractional scale, map it back to the logical size with
+ * wp_viewport. Input arrives in logical surface units, so the multiplier folds
+ * in the scale as well as the engine density. */
+
+static void apply_scale(WlPriv *p) {
+    float s = p->frac_scale > 0.f ? p->frac_scale : (float)p->int_scale;
+    if (s <= 0.f) s = 1.f;
+    p->buf_scale = s;
+    int lw = p->logical_w > 0 ? p->logical_w : 1;
+    int lh = p->logical_h > 0 ? p->logical_h : 1;
+    int bw = (int)lroundf((float)lw * s);
+    int bh = (int)lroundf((float)lh * s);
+    if (bw < 1) bw = 1;
+    if (bh < 1) bh = 1;
+    if (p->viewport) {
+        wl_surface_set_buffer_scale(p->surface, 1);
+        wp_viewport_set_destination(p->viewport, lw, lh);
+    } else {
+        wl_surface_set_buffer_scale(p->surface, (int32_t)(s + 0.5f));
+    }
+    if (p->egl_win) wl_egl_window_resize(p->egl_win, bw, bh, 0, 0);
+    if (p->self) { p->self->width = bw; p->self->height = bh; }
+    pbx_anw_resize(bw, bh);
+    pbx_anw_set_buffer_scale(s);
+    /* Pointer events arrive in logical units; the engine wants
+     * viewportPixels / effectiveDensity, and effectiveDensity already carries
+     * the buffer scale, so the mapping is just 1/baseDensity. */
+    p->in_scale = p->in_scale_override > 0.f ? p->in_scale_override
+                                            : (p->dpi > 0.f ? 1.f / p->dpi : 1.f);
+}
+
+static void surface_enter(void *data, struct wl_surface *s, struct wl_output *o) {
+    (void)data; (void)s; (void)o;
+}
+static void surface_leave(void *data, struct wl_surface *s, struct wl_output *o) {
+    (void)data; (void)s; (void)o;
+}
+static void surface_preferred_buffer_scale(void *data, struct wl_surface *s, int32_t factor) {
+    (void)s;
+    WlPriv *p = data;
+    if (p->scale_locked) return;
+    if (factor > 0) p->int_scale = factor;
+    apply_scale(p);
+}
+static void surface_preferred_buffer_transform(void *data, struct wl_surface *s, uint32_t t) {
+    (void)data; (void)s; (void)t;
+}
+static const struct wl_surface_listener surface_listener = {
+    .enter = surface_enter,
+    .leave = surface_leave,
+    .preferred_buffer_scale = surface_preferred_buffer_scale,
+    .preferred_buffer_transform = surface_preferred_buffer_transform,
+};
+
+/* ---- decorations ----------------------------------------------------------
+ * Ask for server-side decorations so the compositor draws a real titlebar
+ * (close/min/max, drag, resize). If only client-side is available we log it and
+ * stay borderless rather than drawing our own. */
+static void deco_configure(void *data, struct zxdg_toplevel_decoration_v1 *d, uint32_t mode) {
+    (void)data; (void)d;
+    const char *name = mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE ? "server-side"
+                     : mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE ? "client-side"
+                     : "none";
+    fprintf(stderr, "[wayland] decoration mode: %s\n", name);
+}
+static const struct zxdg_toplevel_decoration_v1_listener deco_listener = {
+    .configure = deco_configure,
+};
+
+/* ---- fractional scale ----------------------------------------------------- */
+static void frac_preferred_scale(void *data, struct wp_fractional_scale_v1 *fs, uint32_t scale) {
+    (void)fs;
+    WlPriv *p = data;
+    if (p->scale_locked) return;
+    if (scale > 0) p->frac_scale = (float)scale / 120.0f;
+    apply_scale(p);
+}
+static const struct wp_fractional_scale_v1_listener frac_listener = {
+    .preferred_scale = frac_preferred_scale,
+};
+
 /* ---- listeners ---- */
 
 static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
@@ -323,6 +437,15 @@ static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
         p->seat = wl_registry_bind(reg, name, &wl_seat_interface,
                                    bind_version(version, &wl_seat_interface));
         wl_seat_add_listener(p->seat, &seat_listener, p);
+    } else if (strcmp(iface, zxdg_decoration_manager_v1_interface.name) == 0 && !p->deco_mgr) {
+        p->deco_mgr = wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface,
+                                       bind_version(version, &zxdg_decoration_manager_v1_interface));
+    } else if (strcmp(iface, wp_viewporter_interface.name) == 0 && !p->viewporter) {
+        p->viewporter = wl_registry_bind(reg, name, &wp_viewporter_interface,
+                                         bind_version(version, &wp_viewporter_interface));
+    } else if (strcmp(iface, wp_fractional_scale_manager_v1_interface.name) == 0 && !p->frac_mgr) {
+        p->frac_mgr = wl_registry_bind(reg, name, &wp_fractional_scale_manager_v1_interface,
+                                       bind_version(version, &wp_fractional_scale_manager_v1_interface));
     }
 }
 
@@ -361,6 +484,8 @@ static void toplevel_configure(void *data, struct xdg_toplevel *tl,
                                struct wl_array *states) {
     (void)tl; (void)states;
     WlPriv *p = data;
+    if (width > 0 && height > 0 && (width != p->pending_w || height != p->pending_h))
+        fprintf(stderr, "[wayland] toplevel configure %dx%d\n", width, height);
     if (width > 0 && height > 0) {
         p->pending_w = width;
         p->pending_h = height;
@@ -397,20 +522,60 @@ static const struct xdg_toplevel_listener toplevel_listener = {
 static int wl_open(PbxWindowBackend *self, int w, int h, const char *title) {
     WlPriv *p = calloc(1, sizeof *p);
     if (!p) return -1;
+    p->self = self;
 
-    /* The engine's UI hit-tests in logical units: the client divides pointer
+    /* The engine's UI hit-tests in logical units: the Java layer divides pointer
      * coordinates by the display density before handing them to the natives.
-     * Window events arrive in physical pixels, so default to 1/dpiScale. */
-    const char *sc = getenv("PBX_INPUT_SCALE");
-    if (sc && *sc) {
-        p->scale = (float)atof(sc);
-    } else {
-        const char *ds = getenv("PBX_DPI_SCALE");
-        float dpi = ds && *ds ? (float)atof(ds) : 2.0f;
-        p->scale = dpi > 0 ? 1.0f / dpi : 1.0f;
+     * Surface-local events are logical pixels, so the base multiplier is
+     * 1/dpiScale (the buffer scale is folded in by apply_scale). */
+    const char *isc = getenv("PBX_INPUT_SCALE");
+    p->in_scale_override = (isc && *isc) ? (float)atof(isc) : 0.f;
+    const char *ds = getenv("PBX_DPI_SCALE");
+    p->dpi = ds && *ds ? (float)atof(ds) : 2.0f;
+    if (p->dpi <= 0) p->dpi = 1.0f;
+    p->in_scale = p->in_scale_override > 0.f ? p->in_scale_override : 1.0f / p->dpi;
+    p->int_scale = 1;
+    /* PBX_TEST_SCALE=<s>: pretend the compositor asked for this buffer scale.
+     * Lets the HiDPI path be exercised on a scale-1 desktop. Debug hook. */
+    {
+        const char *ts = getenv("PBX_TEST_SCALE");
+        if (ts && *ts) {
+            float f = (float)atof(ts);
+            if (f > 0.f) {
+                p->frac_scale = f;
+                p->scale_locked = 1;
+                fprintf(stderr, "[wayland] TEST buffer scale %.2f\n", f);
+            }
+        }
     }
-    if (p->scale <= 0) p->scale = 1.0f;
+    p->logical_w = w > 0 ? w : 1;
+    p->logical_h = h > 0 ? h : 1;
     g_trace_input = getenv("PBX_TRACE_INPUT") != NULL;
+
+    {
+        const char *tr = getenv("PBX_TEST_RESIZE");
+        double at = 0;
+        int tw = 0, th = 0;
+        if (tr && sscanf(tr, "%lf:%dx%d", &at, &tw, &th) == 3 && at > 0 &&
+            tw > 0 && th > 0) {
+            p->dbg_resize_at = at;
+            p->dbg_w = tw;
+            p->dbg_h = th;
+            fprintf(stderr, "[wayland] TEST will resize to %dx%d after %.1fs\n",
+                    tw, th, at);
+        } else if (tr && sscanf(tr, "%lf:fullscreen", &at) == 1 && at > 0) {
+            p->dbg_resize_at = at;
+            p->dbg_w = -1;
+            fprintf(stderr, "[wayland] TEST will go fullscreen after %.1fs\n", at);
+        } else if (tr && sscanf(tr, "%lf:unfullscreen", &at) == 1 && at > 0) {
+            p->dbg_resize_at = at;
+            p->dbg_w = 0;
+            fprintf(stderr, "[wayland] TEST will leave fullscreen after %.1fs\n", at);
+        }
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        p->t0 = (double)now.tv_sec + (double)now.tv_nsec / 1e9;
+    }
 
     p->dpy = wl_display_connect(NULL);
     if (!p->dpy) {
@@ -434,18 +599,37 @@ static int wl_open(PbxWindowBackend *self, int w, int h, const char *title) {
     xdg_wm_base_add_listener(p->wm_base, &wm_base_listener, p);
 
     p->surface = wl_compositor_create_surface(p->compositor);
+    wl_surface_add_listener(p->surface, &surface_listener, p);
+    if (p->viewporter)
+        p->viewport = wp_viewporter_get_viewport(p->viewporter, p->surface);
+    if (p->frac_mgr) {
+        p->frac = wp_fractional_scale_manager_v1_get_fractional_scale(p->frac_mgr, p->surface);
+        wp_fractional_scale_v1_add_listener(p->frac, &frac_listener, p);
+    }
     p->xdg_surface = xdg_wm_base_get_xdg_surface(p->wm_base, p->surface);
     xdg_surface_add_listener(p->xdg_surface, &xdg_surface_listener, p);
     p->toplevel = xdg_surface_get_toplevel(p->xdg_surface);
     xdg_toplevel_add_listener(p->toplevel, &toplevel_listener, p);
     xdg_toplevel_set_title(p->toplevel, title ? title : "PenguinBlox");
     xdg_toplevel_set_app_id(p->toplevel, "penguinblox");
+    xdg_toplevel_set_min_size(p->toplevel, 320, 240);
+    if (p->deco_mgr) {
+        p->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(p->deco_mgr, p->toplevel);
+        zxdg_toplevel_decoration_v1_add_listener(p->deco, &deco_listener, p);
+        zxdg_toplevel_decoration_v1_set_mode(p->deco,
+                                             ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    }
     wl_surface_commit(p->surface);
 
-    /* first configure */
+    /* First configure: delivers the initial size, the decoration mode and (on
+     * HiDPI) the preferred scale. */
     wl_display_roundtrip(p->dpy);
+    if (p->pending_w > 0 && p->pending_h > 0) {
+        p->logical_w = p->pending_w;
+        p->logical_h = p->pending_h;
+    }
 
-    p->egl_win = wl_egl_window_create(p->surface, w, h);
+    p->egl_win = wl_egl_window_create(p->surface, p->logical_w, p->logical_h);
     if (!p->egl_win) {
         fprintf(stderr, "[wayland] wl_egl_window_create failed\n");
         return -1;
@@ -454,10 +638,12 @@ static int wl_open(PbxWindowBackend *self, int w, int h, const char *title) {
     self->priv = p;
     self->native = p->egl_win;
     self->native_display = p->dpy;
-    self->width = w;
-    self->height = h;
-    fprintf(stderr, "[wayland] window ready %dx%d (configured=%d)\n", w, h,
-            p->configured);
+    apply_scale(p); /* sizes the buffer + publishes to the ANativeWindow */
+    fprintf(stderr,
+            "[wayland] window ready %dx%d logical -> %dx%d buffer "
+            "(scale %.2f, decorations=%s, configured=%d)\n",
+            p->logical_w, p->logical_h, self->width, self->height, p->buf_scale,
+            p->deco ? "server-side requested" : "none", p->configured);
     return 0;
 }
 
@@ -476,6 +662,31 @@ static int wl_wait_mapped(PbxWindowBackend *self, int timeout_ms) {
 static int wl_dispatch(PbxWindowBackend *self, int timeout_ms) {
     WlPriv *p = self->priv;
     if (!p) return 0;
+
+    /* Debug hook: force a compositor resize so the resize path can be tested
+     * without dragging the window edge. Sets a pending action string read from
+     * PBX_TEST_RESIZE: "<sec>:<W>x<H>" forces a size, "<sec>:full" toggles
+     * fullscreen. */
+    if (!p->dbg_done && p->dbg_resize_at > 0) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if ((double)now.tv_sec + (double)now.tv_nsec / 1e9 - p->t0 >= p->dbg_resize_at) {
+            p->dbg_done = 1;
+            if (p->toplevel && p->dbg_w > 0 && p->dbg_h > 0) {
+                fprintf(stderr, "[wayland] TEST forcing resize to %dx%d\n",
+                        p->dbg_w, p->dbg_h);
+                xdg_toplevel_set_min_size(p->toplevel, p->dbg_w, p->dbg_h);
+                xdg_toplevel_set_max_size(p->toplevel, p->dbg_w, p->dbg_h);
+            } else if (p->toplevel && p->dbg_w < 0) {
+                fprintf(stderr, "[wayland] TEST forcing fullscreen\n");
+                xdg_toplevel_set_fullscreen(p->toplevel, NULL);
+            } else if (p->toplevel) {
+                fprintf(stderr, "[wayland] TEST forcing un-fullscreen\n");
+                xdg_toplevel_unset_fullscreen(p->toplevel);
+            }
+            wl_surface_commit(p->surface);
+        }
+    }
 
     wl_display_flush(p->dpy);
 
@@ -511,11 +722,17 @@ static int wl_dispatch(PbxWindowBackend *self, int timeout_ms) {
 
     int resized = 0;
     if (p->pending_w > 0 && p->pending_h > 0 &&
-        (p->pending_w != self->width || p->pending_h != self->height)) {
-        self->width = p->pending_w;
-        self->height = p->pending_h;
-        if (p->egl_win) wl_egl_window_resize(p->egl_win, self->width, self->height, 0, 0);
-        pbx_anw_resize(self->width, self->height);
+        (p->pending_w != p->logical_w || p->pending_h != p->logical_h)) {
+        p->logical_w = p->pending_w;
+        p->logical_h = p->pending_h;
+        apply_scale(p);
+        fprintf(stderr, "[wayland] resize -> %dx%d logical, %dx%d buffer\n",
+                p->logical_w, p->logical_h, self->width, self->height);
+        /* Release the size lock the debug hook took. */
+        if (p->dbg_done && p->dbg_w > 0 && p->toplevel) {
+            xdg_toplevel_set_min_size(p->toplevel, 320, 240);
+            xdg_toplevel_set_max_size(p->toplevel, 0, 0);
+        }
         resized = 1;
     }
     return resized;
@@ -523,10 +740,10 @@ static int wl_dispatch(PbxWindowBackend *self, int timeout_ms) {
 
 static void wl_resize_egl(PbxWindowBackend *self, int w, int h) {
     WlPriv *p = self->priv;
-    if (p && p->egl_win) {
-        wl_egl_window_resize(p->egl_win, w, h, 0, 0);
-        self->width = w;
-        self->height = h;
+    if (p && w > 0 && h > 0) {
+        p->logical_w = w;
+        p->logical_h = h;
+        apply_scale(p);
     }
 }
 
@@ -534,6 +751,9 @@ static void wl_close(PbxWindowBackend *self) {
     WlPriv *p = self->priv;
     if (!p) return;
     if (p->egl_win) wl_egl_window_destroy(p->egl_win);
+    if (p->frac) wp_fractional_scale_v1_destroy(p->frac);
+    if (p->viewport) wp_viewport_destroy(p->viewport);
+    if (p->deco) zxdg_toplevel_decoration_v1_destroy(p->deco);
     if (p->toplevel) xdg_toplevel_destroy(p->toplevel);
     if (p->xdg_surface) xdg_surface_destroy(p->xdg_surface);
     if (p->surface) wl_surface_destroy(p->surface);
@@ -541,6 +761,9 @@ static void wl_close(PbxWindowBackend *self) {
     if (p->keyboard) wl_keyboard_release(p->keyboard);
     if (p->touch) wl_touch_release(p->touch);
     if (p->seat) wl_seat_release(p->seat);
+    if (p->frac_mgr) wp_fractional_scale_manager_v1_destroy(p->frac_mgr);
+    if (p->viewporter) wp_viewporter_destroy(p->viewporter);
+    if (p->deco_mgr) zxdg_decoration_manager_v1_destroy(p->deco_mgr);
     if (p->wm_base) xdg_wm_base_destroy(p->wm_base);
     if (p->compositor) wl_compositor_destroy(p->compositor);
     if (p->reg) wl_registry_destroy(p->reg);

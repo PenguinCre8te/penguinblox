@@ -31,24 +31,40 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(WAYLAND REQUIRED wayland-client wayland-egl)
 pkg_check_modules(X11 REQUIRED x11)
 
-# ---- xdg-shell protocol code generation ----
+# ---- wayland protocol code generation ----
+# xdg-shell (window), xdg-decoration (titlebar), viewporter + fractional-scale
+# (HiDPI / fractional scaling).
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
-set(XDG_SHELL_XML "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml")
-if(NOT EXISTS ${XDG_SHELL_XML})
-  message(FATAL_ERROR "xdg-shell.xml not found (install wayland-protocols)")
-endif()
+set(WP_DIR "/usr/share/wayland-protocols")
 set(GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/gen)
 file(MAKE_DIRECTORY ${GEN_DIR})
-add_custom_command(
-  OUTPUT ${GEN_DIR}/xdg-shell-client-protocol.h
-  COMMAND ${WAYLAND_SCANNER} client-header ${XDG_SHELL_XML}
-          ${GEN_DIR}/xdg-shell-client-protocol.h
-  DEPENDS ${XDG_SHELL_XML})
-add_custom_command(
-  OUTPUT ${GEN_DIR}/xdg-shell-protocol.c
-  COMMAND ${WAYLAND_SCANNER} private-code ${XDG_SHELL_XML}
-          ${GEN_DIR}/xdg-shell-protocol.c
-  DEPENDS ${XDG_SHELL_XML})
+
+# pbx_proto(<xml> <basename>): generate <basename>-client-protocol.h / -protocol.c
+# and append them to PBX_PROTO_{SRC,HDR} in the parent scope.
+function(pbx_proto xml base)
+  if(NOT EXISTS ${xml})
+    message(FATAL_ERROR "wayland protocol ${xml} not found (install wayland-protocols)")
+  endif()
+  add_custom_command(
+    OUTPUT ${GEN_DIR}/${base}-client-protocol.h
+    COMMAND ${WAYLAND_SCANNER} client-header ${xml}
+            ${GEN_DIR}/${base}-client-protocol.h
+    DEPENDS ${xml})
+  add_custom_command(
+    OUTPUT ${GEN_DIR}/${base}-protocol.c
+    COMMAND ${WAYLAND_SCANNER} private-code ${xml}
+            ${GEN_DIR}/${base}-protocol.c
+    DEPENDS ${xml})
+  set(PBX_PROTO_SRC ${PBX_PROTO_SRC} ${GEN_DIR}/${base}-protocol.c PARENT_SCOPE)
+  set(PBX_PROTO_HDR ${PBX_PROTO_HDR} ${GEN_DIR}/${base}-client-protocol.h PARENT_SCOPE)
+endfunction()
+
+pbx_proto(${WP_DIR}/stable/xdg-shell/xdg-shell.xml xdg-shell)
+pbx_proto(${WP_DIR}/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml
+          xdg-decoration-unstable-v1)
+pbx_proto(${WP_DIR}/stable/viewporter/viewporter.xml viewporter)
+pbx_proto(${WP_DIR}/staging/fractional-scale/fractional-scale-v1.xml
+          fractional-scale-v1)
 
 # ---- shims (each must carry the right SONAME) ----
 function(pbx_shim name)
@@ -124,8 +140,8 @@ add_executable(penguinblox-loader
   loader/window/wayland.c
   loader/window/display.c
   loader/window/input.c
-  ${GEN_DIR}/xdg-shell-client-protocol.h
-  ${GEN_DIR}/xdg-shell-protocol.c)
+  ${PBX_PROTO_HDR}
+  ${PBX_PROTO_SRC})
 
 set_target_properties(penguinblox-loader PROPERTIES ENABLE_EXPORTS ON OUTPUT_NAME loader)
 target_include_directories(penguinblox-loader PRIVATE
@@ -139,7 +155,7 @@ target_include_directories(penguinblox-loader PRIVATE
   ${WAYLAND_INCLUDE_DIRS}
   ${X11_INCLUDE_DIRS})
 target_link_libraries(penguinblox-loader PRIVATE
-  android dl pthread
+  android dl pthread m
   ${WAYLAND_LIBRARIES} ${X11_LIBRARIES})
 target_link_directories(penguinblox-loader PRIVATE
   ${WAYLAND_LIBRARY_DIRS} ${X11_LIBRARY_DIRS})

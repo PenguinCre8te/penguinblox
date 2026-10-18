@@ -42,6 +42,14 @@ void pbx_anw_resize(int width, int height) {
     g_window.height = height;
 }
 
+static float g_buf_scale = 1.0f;
+
+void pbx_anw_set_buffer_scale(float scale) {
+    g_buf_scale = (scale > 0.f) ? scale : 1.0f;
+}
+
+float pbx_anw_buffer_scale(void) { return g_buf_scale; }
+
 void pbx_anw_get_singleton(PbxWindow **out_window) { *out_window = &g_window; }
 
 void *pbx_anw_egl_native(void *anative_window) {
@@ -84,12 +92,29 @@ void ANativeWindow_release(ANativeWindow *w) {
     }
 }
 
+/* PBX_TRACE_ANW=1: log who asks for the window geometry. Tells us whether the
+ * engine polls the size every frame (resize is then automatic) or only once at
+ * startup (resize needs an explicit surface-changed notification). */
+static long g_n_getw;
+static int anw_trace(void) {
+    static int t = -1;
+    if (t < 0) t = getenv("PBX_TRACE_ANW") != NULL;
+    return t;
+}
+
 int32_t ANativeWindow_getWidth(ANativeWindow *w) {
-    return w ? ((PbxWindow *)w)->width : 0;
+    int32_t v = w ? ((PbxWindow *)w)->width : 0;
+    long n = ++g_n_getw;
+    if (anw_trace() && (n <= 4 || (n % 600) == 0))
+        fprintf(stderr, "[anw] getWidth -> %d (#%ld)\n", v, n);
+    return v;
 }
 
 int32_t ANativeWindow_getHeight(ANativeWindow *w) {
-    return w ? ((PbxWindow *)w)->height : 0;
+    int32_t v = w ? ((PbxWindow *)w)->height : 0;
+    if (anw_trace() && (g_n_getw <= 4 || (g_n_getw % 600) == 0))
+        fprintf(stderr, "[anw] getHeight -> %d\n", v);
+    return v;
 }
 
 int32_t ANativeWindow_getFormat(ANativeWindow *w) {
