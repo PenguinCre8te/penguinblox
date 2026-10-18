@@ -1,0 +1,27 @@
+# PenguinBlox configuration
+
+[apk]
+# Source priority: local files matching `local_glob` -> apkmirror_url -> apkmirror scrape
+# -> environment variable PBX_APK_URL.
+local_glob = "com.roblox.client_*.apk"
+apkmirror_url = "https://www.apkmirror.com/wp-content/themes/APKMirror/download.php?id=16543726&key=fcc2c5d43f587d16f5fd4ec9b1db4f9cf5971c41&forcebaseapk=true"
+# Scrape fallback: APKMirror release listing for the package.
+apkmirror_package = "roblox"
+user_agent = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+
+[runtime]
+# Which ABIs to extract from the APK (first is the one we run).
+abis = ["arm64-v8a"]
+# Backend: auto | wayland | x11
+display = "auto"
+window_width = 1280
+window_height = 720
+window_title = "PenguinBlox"
+
+[paths]
+# All paths are relative to the repository root unless absolute.
+cache_dir = "workspace/cache"
+apk_dir = "workspace/apk"
+patched_dir = "workspace/patched"
+data_dir = "workspace/data"
+log_dir = "logs"

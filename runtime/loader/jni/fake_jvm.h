@@ -1,0 +1,144 @@
+/* Fake JavaVM/JNIEnv: enough of the JNI tables for libroblox.so to run
+ * without a JVM. Object model + registry in stubs.c, tables in fake_jvm.c. */
+#pragma once
+#include <jni.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- object model ---- */
+typedef enum {
+    PBXOBJ_CLASS,
+    PBXOBJ_STRING,
+    PBXOBJ_OBJ,
+    PBXOBJ_ARRAY,
+    PBXOBJ_THROWABLE,
+} PbxObjKind;
+
+typedef struct PbxObject {
+    PbxObjKind kind;
+    char *cls;        /* internal slash name; for arrays "[X" style */
+    int grefs;
+    char *utf8;       /* PBXOBJ_STRING */
+    size_t utf8_len;
+    void *data;       /* PBXOBJ_ARRAY element storage */
+    jsize alen;
+    char akind;       /* array component: Z B C S I J F D */
+    struct PbxObject *next;
+} PbxObject;
+
+PbxObject *pbx_obj_class_find(const char *cls);      /* create-or-get singleton */
+PbxObject *pbx_obj_new_string(const char *utf8);
+PbxObject *pbx_obj_new(const char *cls);
+PbxObject *pbx_obj_new_array(char akind, jsize n);
+PbxObject *pbx_obj_as(jobject o);                    /* NULL if not ours */
+const char *pbx_obj_classname(jobject o);            /* NULL for NULL */
+char *pbx_jstring_dup(jstring s);                    /* malloc'd UTF-8 copy ("" for NULL) */
+void pbx_obj_dump_stats(void);
+
+/* ---- method/field registry ---- */
+typedef enum {
+    PBXRET_VOID, PBXRET_OBJ, PBXRET_BOOL, PBXRET_BYTE, PBXRET_CHAR,
+    PBXRET_SHORT, PBXRET_INT, PBXRET_LONG, PBXRET_FLOAT, PBXRET_DOUBLE,
+} PbxRetKind;
+
+typedef void        (*PbxHVoid)(JNIEnv *, jobject, const jvalue *);
+typedef jobject     (*PbxHObj)(JNIEnv *, jobject, const jvalue *);
+typedef jboolean    (*PbxHZ)(JNIEnv *, jobject, const jvalue *);
+typedef jbyte       (*PbxHB)(JNIEnv *, jobject, const jvalue *);
+typedef jchar       (*PbxHC)(JNIEnv *, jobject, const jvalue *);
+typedef jshort      (*PbxHS)(JNIEnv *, jobject, const jvalue *);
+typedef jint        (*PbxHI)(JNIEnv *, jobject, const jvalue *);
+typedef jlong       (*PbxHJ)(JNIEnv *, jobject, const jvalue *);
+typedef jfloat      (*PbxHF)(JNIEnv *, jobject, const jvalue *);
+typedef jdouble     (*PbxHD)(JNIEnv *, jobject, const jvalue *);
+
+typedef struct {
+    const char *cls;
+    const char *name;
+    const char *sig;
+    PbxRetKind ret;
+    void *fn;
+} PbxJniImpl;
+
+void pbx_jni_register(const PbxJniImpl *impl);
+const PbxJniImpl *pbx_jni_find(const char *cls, const char *name, const char *sig);
+
+typedef struct PbxMethodId {
+    char *cls, *name, *sig;
+    PbxRetKind ret;
+    char n_args;       /* decoded argument count */
+    char arg_types[16];/* JNI letters per arg (V not included) */
+    const PbxJniImpl *impl;
+    int logged;
+    struct PbxMethodId *next;
+} PbxMethodId;
+
+typedef struct PbxFieldId {
+    char *cls, *name, *sig;
+    int is_static;
+    int logged;
+    struct PbxFieldId *next;
+} PbxFieldId;
+
+PbxMethodId *pbx_method_get(const char *cls, const char *name, const char *sig);
+PbxFieldId *pbx_field_get(const char *cls, const char *name, const char *sig, int is_static);
+
+/* static field values (Build.* etc.) */
+bool pbx_static_field_int(const char *cls, const char *name, jint *out);
+bool pbx_static_field_obj(const char *cls, const char *name, jobject *out, JNIEnv *env);
+
+/* instance-field values for Java param objects (see app_bridge.c) */
+int pbx_known_field_int(PbxFieldId *f, jint *out);
+int pbx_known_field_float(PbxFieldId *f, jfloat *out);
+int pbx_known_field_bool(PbxFieldId *f, jboolean *out);
+jobject pbx_known_field_obj(JNIEnv *env, PbxFieldId *f);
+
+/* ---- game join (join.c) ----
+ * StartGameParams fields the loader fills in for `./pbx join <placeId>`; the
+ * engine reads them off the (fake) Java params object it is handed. */
+int pbx_join_field_obj(JNIEnv *env, PbxFieldId *f, jobject *out);
+int pbx_join_field_long(PbxFieldId *f, jlong *out);
+int pbx_join_field_int(PbxFieldId *f, jint *out);
+int pbx_join_field_bool(PbxFieldId *f, jboolean *out);
+int pbx_join_armed(void);
+int pbx_join_start(void *handle);
+void pbx_join_register(void);
+jobject pbx_app_surface(void);
+
+/* ---- native method registry (RegisterNatives + bootstrap dlsym) ---- */
+typedef struct PbxNative {
+    char *cls, *name, *sig;
+    void *fn;
+    struct PbxNative *next;
+} PbxNative;
+
+void pbx_native_register(const char *cls, const char *name, const char *sig, void *fn);
+void *pbx_native_find(const char *cls, const char *name, const char *sig);
+void pbx_native_dump(void);
+
+/* ---- VM ---- */
+void pbx_jni_init(JavaVM **out_vm, JNIEnv **out_env);
+JNIEnv *pbx_jni_env(void);
+JavaVM *pbx_jni_vm(void);
+void pbx_jni_report(void);
+void pbx_jni_register_impl(const PbxJniImpl *impl);
+void pbx_jni_note_unimpl(void);
+
+/* app-bridge / activity Java API (impls registered in app_bridge.c) */
+void pbx_app_params_register(void);
+
+/* fast-flag glue: notify the engine its flag system is ready (flags.c) */
+void pbx_flags_mark_loaded(void *handle);
+void pbx_debug_poke(void *handle);
+
+/* generic unimplemented vtable slot */
+int64_t pbx_jni_unimpl(void);
+
+#ifdef __cplusplus
+}
+#endif

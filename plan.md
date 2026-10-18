@@ -1,0 +1,343 @@
+# PenguinBlox — Native ARM64 Linux Runtime for the Roblox Android APK
+
+**Goal:** one-command pipeline that fetches/caches the latest `arm64-v8a` Roblox APK, extracts
+`libroblox.so` + assets, and executes it natively on a glibc aarch64 Linux host via a
+Bionic→glibc compatibility layer, a minimal fake-JNI environment, and a Wayland/X11+EGL
+window shim.
+
+**Priority (per user):** *get the app working first*. A ready-made APK already exists in the
+repo root and is the highest-priority source; the APKMirror download URL is wired in as the
+automated source. Phases below are ordered by bring-up criticality, not by architectural
+purity.
+
+---
+
+## 1. Host survey (verified)
+
+| Item | Result |
+|---|---|
+| Arch / OS | `aarch64`, Ubuntu 25.10, kernel 7.1, glibc (Ubuntu 2.41-era) |
+| Toolchain | gcc 15.2, clang, cmake 3.31, meson, ninja, make, python 3.13, rustc/cargo |
+| Display | Wayland session (`wayland-0`) + Xwayland (`DISPLAY=:1`) |
+| Graphics | Mesa EGL 1.5, GLESv2, Vulkan loaders — `libEGL.so.1`, `libGLESv2.so.2` present; dev symlinks exist |
+| Libraries | `wayland-client 1.24`, `x11 1.8`, `egl 1.5`, `vulkan 1.4` pkg-config available |
+| Java / unzip | `java`, `unzip`, `zipinfo`, `readelf`, `objdump` present; **no** aapt/apksigner/patchelf (not needed) |
+| Android pkgs | `android-liblog:arm64`, `android-libbase:arm64` installed at `/usr/lib/aarch64-linux-gnu/android/` (fallback only) |
+| Network | Works; APKMirror `download.php` verified → HTTP 302 to a signed R2 URL (1 h expiry, follow with `curl -L`) |
+| Rejected sources | APKPure & apkpure API (Cloudflare challenge), F-Droid (not published), uptodown (HTML only), roblox.com download endpoint (redirects to Windows installer) |
+
+**Key hazard found:** `/usr/lib/aarch64-linux-gnu/libc.so` and `libm.so` are **linker scripts
+(text)** — unusable as `DT_NEEDED` targets. The compat directory must contain real-ELF
+symlinks (`libc.so → libc.so.6`, `libm.so → libm.so.6`, `libdl.so → libdl.so.2`).
+
+## 2. APK survey (verified — `com.roblox.client_2.742.1059-3222`, 234 MB, 2379 entries)
+
+- `lib/arm64-v8a/libroblox.so` — 111,411,576 bytes, ELF64 aarch64 `DYN`, `SONAME libroblox.so`,
+  **`BIND_NOW` / `DF_1_NOW`** → every undefined symbol must resolve at `dlopen`.
+- `DT_NEEDED`: `libandroid.so, liblog.so, libOpenMAXAL.so, libmediandk.so, libGLESv2.so,
+  libEGL.so, libOpenSLES.so, libm.so, libdl.so, libc.so`
+- **Entry point: `JNI_OnLoad@@LIBROBLOX` (2840 bytes) is exported** — no need to emulate the
+  Java/Kotlin layer to start the engine.
+- 555 exported `Java_com_roblox.*` natives (JNI functions the Java side would call).
+- **568 undefined symbols**, all versioned against bionic versions
+  (`LIBC`, `LIBC_N`, `LIBC_O` in `.gnu.version_r`) → naive `dlopen` on glibc fails with
+  *“version LIBC not found”*.
+- Undefined-symbol groups → shim ownership:
+  - `ANativeWindow_*`, `AAssetManager_*`, `AAsset_*`, `AConfiguration_*`, `ALooper_*` → **libandroid shim**
+  - `__android_log_*`, `__android_log_assert` → **liblog shim**
+  - `AMediaCodec_*`, `AMediaFormat_*`, `AMEDIAFORMAT_KEY_*` (data symbols), `AMediaExtractor_*` → **libmediandk shim**
+  - `slCreateEngine` & friends → **libOpenSLES shim**
+  - OpenMAX AL symbols → **libOpenMAXAL shim**
+  - `__system_property_get`, `android_set_abort_message` (bionic libc) → **libandroid/liblog shim**
+  - 91 `egl*`/`gl*` imports (standard GLES2/3 + EGL) → **Mesa** (aliased) + **EGL wrapper**
+  - `pthread_*`, `dlopen`, `gettid`, `strlcpy/strlcat` (glibc ≥2.38 has these), etc. → **glibc**
+- Other APK libs (`libtrampoline.so`, `libbacktrace-native.so`, `libzstd-jni…`) — loaded lazily
+  or not at all; handled by the same compat dir when needed.
+
+## 3. Architecture
+
+```
+                 ┌────────────────────────────────────────────────────┐
+                 │ pbx CLI / Makefile  (single entry point)           │
+                 └────────────┬───────────────────────────────────────┘
+   fetch ──► extract ──► patch+audit ──► build ──► run
+                              │              │        │
+   ┌──────────────────────────▼──┐   ┌───────▼────────▼─────────────────────┐
+   │ Pipeline (Python)           │   │ runtime (C/CMake)                   │
+   │  fetch_apk   local→apkmirr  │   │  loader/penguinblox-run             │
+   │  cache       sha256+version │   │   ├─ fake JavaVM/JNIEnv (555 natives│
+   │  extract     arm64+assets   │   │   │   routed to a stub registry w/  │
+   │  patch_elf   strip bionic   │   │   │   logging of unimplemented calls)│
+   │              verneed        │   │   ├─ entry: JNI_OnLoad + bootstrap   │
+   │  check_compat symbol audit  │   │   │   native-call sequence           │
+   └─────────────────────────────┘   │   ├─ window: Wayland (primary) / X11 │
+                                     │   │   → ANativeWindow + touch input  │
+                                     │   └─ main loop: events→engine→swap   │
+                                     │  shims (built .so with Android SONAMEs):│
+                                     │   libandroid liblog libOpenSLES      │
+                                     │   libmediandk libOpenMAXAL           │
+                                     │   libEGL (wrapper→Mesa)              │
+                                     │  compat/ (runtime lib dir):          │
+                                     │   libc.so→libc.so.6, libm.so→libm.so.6,│
+                                     │   libdl.so→libdl.so.2,               │
+                                     │   libGLESv2.so→Mesa, + built shims    │
+                                     └──────────────────────────────────────┘
+```
+
+**Load model:** `LD_LIBRARY_PATH=compat:build/shims` → `dlopen("libroblox.so")`. The dynamic
+linker resolves `libc.so` etc. through compat symlinks (reusing the already-loaded glibc
+objects via SONAME dedup) and the Android SONAMEs through our shims. The only ELF-level
+surgery is **neutralizing bionic symbol versions** (`.gnu.version` entries for `SHN_UNDEF`
+symbols set to `*global*`), so references bind to glibc default versions. VERDEF/`LIBROBLOX`
+exports left intact.
+
+**JNI model:** we become the JVM. `JavaVM`/`JNIEnv` function tables are static C structs
+pointing at our implementations; unknown classes/methods are auto-registered as returning
+safe defaults (0/NULL) and logged to `logs/jni_unimplemented.log` for fast iteration.
+
+**Display model:** `ANativeWindow_fromSurface()` returns our own window object. `libEGL`
+wrapper interposes `eglCreateWindowSurface`/`eglSwapBuffers` and unwraps our object into the
+native type (`wl_egl_window*` on Wayland, `Window` on X11) before forwarding to Mesa.
+
+## 4. Project structure
+
+```
+penguinblox/
+├── plan.md                    # this file
+├── README.md                  # build/run/troubleshoot doc
+├── Makefile                   # ENTRY POINT: make fetch|extract|patch|build|check|run|all
+├── pbx                        # thin CLI wrapper (./pbx run, ./pbx fetch …)
+├── config/config.toml         # apk sources, window size, backend, dirs
+├── tools/                     # Python orchestration
+│   ├── common.py              # paths, logging, subprocess helpers
+│   ├── cache.py               # sha256/version metadata (workspace/cache/state.json)
+│   ├── fetch_apk.py           # source priority: local APK → apkmirror direct URL
+│   │                          #   → apkmirror HTML scrape → $PBX_APK_URL
+│   ├── extract_apk.py         # selective unzip: lib/arm64-v8a/**, assets/**, manifest
+│   ├── patch_elf.py           # zero version refs for SHN_UNDEF in .gnu.version;
+│   │                          #   unpack Android APS2 .rela.dyn -> standard RELA
+│   ├── check_compat.py        # UND audit vs glibc + shim exports; exit≠0 if unresolved
+│   └── inspect_entrypoints.py # lists JNI_OnLoad / Java_* natives / bootstrap candidates
+├── runtime/
+│   ├── CMakeLists.txt
+│   ├── loader/                # executable: penguinblox-run
+│   │   ├── main.c             # argv/env, setup dirs, dlopen, bootstrap, main loop
+│   │   ├── jni/fake_jvm.c|.h  # JavaVM/JNIEnv tables (pure C, no NDK required)
+│   │   ├── jni/stubs.c        # FindClass/GetMethodID/Call* impls + registry
+│   │   ├── jni/bootstrap.c    # ordered native-call sequence (files, settings, GL init)
+│   │   ├── jni/app_bridge.c   # app-shell Java objects/fields (PlatformParams, DeviceStaticParams)
+│   │   ├── jni/join.c         # StartGameParams + nativeAppBridgeV2StartGameWithParam
+│   │   ├── window/window.h    # backend-agnostic surface interface
+│   │   ├── window/wayland.c   # wl_display + xdg-shell + wl_seat (primary)
+│   │   ├── window/x11.c       # XCreateWindow fallback (Xwayland)
+│   │   └── window/input.c     # pointer/touch/keyboard → Android key/motion mapping
+│   ├── shims/
+│   │   ├── common/anw_contract.h  # shared PbxWindow layout w/ EGL accessor
+│   │   ├── libandroid/        # ANativeWindow, AAsset(+Manager), ALooper(epoll), AConfiguration,
+│   │   │                      #   __system_property_get, android_set_abort_message
+│   │   ├── liblog/            # __android_log_* → stderr + journald tag "pbx"
+│   │   ├── libEGL/            # wrapper: exports egl*, DT_NEEDED libEGL.so.1 (Mesa),
+│   │   │                      #   unwraps ANativeWindow → wl_egl_window/Window
+│   │   ├── libOpenSLES/       # slCreateEngine etc.: valid vtables, silent/no-op audio
+│   │   ├── libmediandk/       # AMediaFormat real dict; AMediaCodec_* error stubs;
+│   │   │                      #   AMEDIAFORMAT_KEY_* exported as real char[] strings
+│   │   └── libOpenMAXAL/      # engine/player interface vtables → no-op
+│   └── compat_gen/            # (generated) symlinks: libc.so, libm.so, libdl.so,
+│                              #   libz.so, libGLESv2.so, liblog.so … 
+├── workspace/                 # generated
+│   ├── cache/apk/*.apk + state.json
+│   ├── apk/{lib/arm64-v8a,assets,AndroidManifest.xml}
+│   ├── patched/libroblox.so   # version-stripped copy (original kept pristine)
+│   └── data/                  # fake /data/data + external dirs (logs land here)
+└── logs/
+```
+
+## 5. Single entry point
+
+```sh
+make            # = fetch → extract → patch → build → compat → check  (everything but launch)
+make run        # = make + ./pbx run  (launches the game home page)
+./pbx fetch|extract|patch|build|compat|check|run|join|probe|clean|status
+```
+
+`make` with the pre-placed APK skips download entirely (cache hit by sha256/version).
+`./pbx run` fetches/caches the client-settings document first; `./pbx join <placeId>`
+boots straight into a game.
+
+## 6. Phased bring-up (priority order — each phase has an acceptance test)
+
+**P0 — Pipeline against the local APK (day 1, unblocks everything)**
+1. `fetch_apk.py`: adopt `com.roblox.client_*.apk` in repo root → sha256 into
+   `workspace/cache/state.json`; if absent, fetch via configured APKMirror URL
+   (`curl -L -A <browser>` follows the 302; handle 1 h key expiry by falling back to HTML
+   scrape of the APKMirror release page for a fresh `id`+`key`).
+2. `extract_apk.py`: selective extract; verify `lib/arm64-v8a/libroblox.so` present.
+3. `patch_elf.py`: copy → `workspace/patched/libroblox.so`, neutralize UND versions.
+4. ✅ *Accept:* re-`readelf -V` shows all UND versyms `*global*`; cache reused on 2nd run.
+
+**P1 — Clean `dlopen` (the compatibility floor)**
+1. `compat_gen`: libc/libm/libdl/libz/GLESv2 symlinks (real ELF, not linker scripts).
+2. Shims: `liblog`, `libandroid` (AAsset backed by extracted `assets/`), `libOpenSLES`,
+   `libmediandk`, `libOpenMAXAL` minimal.
+3. `check_compat.py`: parse patched `.dynsym` UND list → subtract symbols exported by
+   glibc (`ctypes`/`dlsym` probe), our shims (readelf), and Mesa → report/exit code.
+   Iteratively add missing symbols to the right shim (put bionic-libc leftovers in libandroid).
+   The patched engine has no section table (see P1 note below), so its symbols are
+   read from `PT_DYNAMIC` (`DT_SYMTAB`/`DT_STRTAB`, count via `DT_GNU_HASH`).
+4. ✅ *Accept:* `penguinblox-run --probe` = `dlopen` succeeds + `dlsym(JNI_OnLoad)` works.
+   The audit covers the engine itself (567 undefined symbols in `libroblox.so`, all
+   resolving), not just its sibling libraries — and it stays valid while a loader is
+   running (read-only `Elf64`).
+
+*Note:* the engine's `.rela.dyn` is an Android APS2 packed-relocation blob that
+glibc cannot read; `patch_elf` decodes it and appends a standard `Elf64_Rela`
+array, extending the last `PT_LOAD` over the file's former section-header table
+(which lives in the `.bss` gap and is zeroed on purpose). That is why tools must
+use `PT_DYNAMIC`, not sections.
+
+**P2 — Engine boots under fake JNI**
+1. `fake_jvm.c`: `GetEnv`/`FindClass`/`GetMethodID`/`Call*Method`/`New*/Get*String*`/
+   `Get/Set*Array*`/`RegisterNatives`/`NewGlobalRef`/`GetObjectClass`/exceptions (no-op).
+2. `bootstrap.c` sequence (discover exact names with `inspect_entrypoints.py`, then call):
+   `JNI_OnLoad` → `nativeSetFilesDirectory(workspace/data)` →
+   `nativeSetExternalDirectory` → settings natives → GL-surface natives once window exists.
+3. Asset/config dirs set up; `ALooper` implemented (epoll) since it's imported.
+4. ✅ *Accept:* log shows JNI_OnLoad returns JNI_VERSION_1_6, engine writes its own
+   log/config files under `workspace/data/`, no unresolved symbols/crash.
+
+**P3 — First frame (the visible milestone)**
+1. Wayland backend (`wl_compositor`+`xdg_shell`+`wl_seat`, `wl_egl_window`), X11 fallback.
+2. `libEGL` wrapper: `eglGetDisplay→eglInitialize→eglChooseConfig→eglCreateWindowSurface`
+   (unwrap window) → `eglSwapBuffers` with damage; forward everything else incl.
+   `eglGetProcAddress` to Mesa.
+3. Drive surface callbacks into the engine from the main loop; forward resize.
+4. ✅ *Accept:* a Roblox window appears on the Wayland session and swaps frames
+   (render may be black/garbled initially — iterate via `jni_unimplemented.log`).
+
+**P4 — Interaction & polish**
+1. Touch/pointer/keyboard mapping (touch-first game → synthesize motion events; then
+   `wl_touch`), audio check (OpenSLES stubs → optional PipeWire backend later),
+   mediandk video (stubs → real only if login/videos require it), input focus, crash
+   watchdog + `logs/` rotation, README troubleshooting matrix.
+2. ✅ *Accept (input):* a synthetic tap on the connection-error dialog's Retry
+   button produces the app's own "Retry in: 2" countdown. The two facts the
+   mapping rests on are taken from the client DEX (`Lmk/e;->onTouch`): the action
+   argument is the engine's own state code (0 Begin / 1 Change / 2 End), not the
+   raw `MotionEvent` action, and every coordinate is divided by the display
+   density before it is handed over (`PBX_INPUT_SCALE`, default `1/dpiScale`).
+3. ✅ *Accept (docs):* `README.md` (quickstart, architecture, config reference,
+   troubleshooting matrix, known limitations); `./pbx status|clean` added.
+   Verification harness: `PBX_DUMP_FRAME` + `PBX_DUMP_AT` + `PBX_DUMP_CROP`
+   (per-frame pixel hashes) and `PBX_AUTO_TAP` (timed synthetic taps).
+4. ⚠ *Not met:* audio is stubbed, mediandk video is stubbed, and there is no
+   crash watchdog / log rotation. These are independent of P4's
+   input/polish scope.
+
+**P5 — Engine networking (done)**
+1. `bionic_compat.c`: bionic↔glibc `struct addrinfo` ABI fix
+   (`PBX_ADDRINFO_LEGACY=1` reproduces the old `HttpError: DnsResolve`).
+2. `bootstrap.c`: provision the trust store the engine's statically linked
+   libcurl expects (`<filesDir>/exe/cacert.pem`, unpacked from the APK's
+   `assets/ssl/cacert.pem`) — without it every request failed with curl 12
+   (`CURLE_SSL_CACERT_BADFILE`) reported as `HttpError: Unknown`.
+3. Diagnostics: `PBX_POKE` raises a `DFLog` category's level word at runtime and
+   `tools/dflog_names.py` recovers the offsets, which is how the abort was
+   traced (`[DFLog::HttpTraceError] CURLOPT_ERRORBUFFER: error adding trust
+   anchors from file: …`).
+4. ✅ *Accept:* `DFLog::HttpTrace` shows `HttpResponse(#… status:401/200 …)`
+   with real bodies; `grep -c HttpError` over the engine log is 0; `strace`
+   shows TLS/HTTP reads of kilobytes (previously a single 5-byte record header
+   per connection, then `close`). The remaining `401`s are the server's answer
+   to an unauthenticated client, not transport failures.
+
+**P6 — Lua app bring-up: login + home page (done)**
+1. The window renders, the DataModel loads `rbxasset://places/Mobile.rbxl`, the
+   Lua VM runs (`ScriptContext` resumes `LuaAppStarterScript`) and the app shell
+   reaches `(stage:LuaApp)`. It then routes
+   `PlatformAccountRouter → Startup → LoginNative` and idles on Roblox's grey
+   login backdrop.
+2. Cause: the engine has no authenticated session.
+   `users.roblox.com/v1/users/authenticated/app-launch-info` answers
+   `401` (*"Authentication token is missing"*, 82 B) at t≈1.2 s, and ~130 ms
+   later the shell switches to `LoginNative` — a Java/WebView page this runtime
+   cannot render, so it waits forever.
+3. Fixed at the call-site level:
+   * the session cookie is pushed into the engine's `CookieJar` the way the Java
+     shell does it (`nativeSetMultipleCookies`), from `PBX_COOKIE_FILE`
+     (default `workspace/data/auth/roblosecurity.txt`); *see* README "Logging in";
+   * the **client-settings document** is fetched by `./pbx` and handed to the
+     engine as the JSON it actually parses (`nativeInitClientSettings(settings,
+     overrides, signature)` from `workspace/cache/clientsettings.json` + `.sig`).
+4. ✅ *Accept:* with a valid `.ROBLOSECURITY`, `app-launch-info` returns `200`
+   and the shell leaves `LoginNative` for the logged-in app shell — the home
+   page renders (nav rail, search, avatar, friends list with thumbnails).
+
+**P7 — Join a game (done)**
+1. Joining on Android is a Java action: the activity builds
+   `com.roblox.engine.jni.autovalue.StartGameParams` and calls
+   `NativeGLInterface.nativeAppBridgeV2StartGameWithParam(params)`. UI clicks
+   are not delivered in this runtime, so the loader plays Java instead
+   (`runtime/loader/jni/join.c`, driven by `./pbx join <placeId>`).
+2. **Root cause of the old disconnect reason 257** was the missing
+   client-settings document: without it the join-transport rollout flags
+   (`DFFlagEnableJoinTicketV22`, `DFIntJoinTicketV2RolloutHundredthsPercentage`,
+   `DFFlagJoinTicketAPIsecurityToken`) stayed at their compiled-in defaults, so
+   the client presented a legacy ticket the modern `RCC` rejects
+   (*"authentication failure … please upgrade"*). Fixing P6's settings hand-off
+   fixed the join.
+3. `join.c` serves the 22 `StartGameParams` getters from `PBX_JOIN_*` and calls
+   `nativeAppBridgeV2StartGameWithParam` at boot (`PBX_JOIN_AT`, default 0).
+4. ✅ *Accept:* `./pbx join 1818` reaches a live server —
+   `! Joining game '<guid>' place 1818 …` → RakNet `OpenReq`/`OpenRep` →
+   `App Level connection accepted!` → `RakNetPasswordAccepted` →
+   `Replicator created` → `Server Prefix: 0.743.0.7431129_…`, the world renders
+   (avatar, leaderboard, health bar, touch controls), and the log carries **no**
+   disconnect reason 257.
+
+**P8 — Proper desktop window (titlebar + scaling) — requested**
+1. Replace the current borderless surface with a real toplevel window: a titlebar
+   with close/minimise/maximise, drag and resize. On Wayland that means
+   `xdg-decoration` (server- or client-side) on top of the existing `xdg-shell`
+   toplevel (`runtime/loader/window/wayland.c`); on X11 set the usual WM
+   hints/`_NET_WM_*` (`runtime/loader/window/x11.c`).
+2. Scaling: negotiate the buffer scale / fractional scale and letterbox vs
+   stretch on size changes; propagate window size to the engine's viewport and
+   keep input mapping consistent with the scale (the existing `PBX_DPI_SCALE` /
+   `PBX_INPUT_SCALE` split is the thing to align).
+3. *Accept:* the window has a usable titlebar and stays correct under resize and
+   on a HiDPI/scaled display; clicks still land where they are aimed.
+
+**P9 — WebView (internal or external browser) — requested, essential for the server list**
+1. Roblox's UI hands many flows to the Java/WebView layer — sign-in, **server
+   list / game-detail pages**, purchases, settings — which this runtime has no
+   equivalent for (`onDataModelNotificationCallback` and the `LoginNative` route
+   are the visible symptoms).
+2. External-browser path (smallest first step): intercept the URL the engine
+   hands the Java layer and open it in the host browser (`xdg-open`), then
+   return through the same cookie jar / deeplink the app expects.
+3. Internal path: embed a real web engine (WebKitGTK or CEF) in a Wayland
+   subsurface/X11 child, bridge JS↔native so the page can call the `Java_*`
+   natives the client expects, and share cookies both ways with the engine's
+   `CookieJar`.
+4. *Accept:* the in-app server list renders and a game can be selected from it
+   (instead of only `./pbx join <placeId>`).
+
+## 7. Risks & mitigations
+
+| Risk | Mitigation |
+|---|---|
+| glibc/bionic semantic differences in hot libc paths (`pthread_*` layout, `mmap` flags, `sigaction`) | ABI-level compatible on aarch64 for public APIs; `check_compat` + symbol-level run-time logging; wrap only where proven broken |
+| BIND_NOW hard-fails on first missing symbol | `check_compat.py` is a hard gate before run; shims grown in response |
+| Engine expects Android EGL extensions / `EGL_ANDROID_*` | Wrapper can advertise/alias extension strings; Mesa fallback; log `eglQueryString` diffs |
+| Engine hard-requires real audio/video codecs | Fail soft: OpenSLES returns valid vtables with drained queues; mediandk returns `AMEDIA_ERROR_UNKNOWN` → engine should fall back |
+| APKMirror key expiry / HTML churn | Local APK is P0 source; direct URL + scrape fallback + `$PBX_APK_URL` override |
+| Fake-JNI surface is 555 natives wide | Registry defaults are safe (0/NULL) and *logged*; fix only what the bring-up path touches |
+| Storage: ~234 MB APK + 111 MB .so + extracted assets | Selective extract (arm64 libs + assets only); patched copy reflinked |
+
+## 8. Docs deliverables
+
+- `README.md`: quickstart (`make run`), architecture summary, config reference,
+  troubleshooting table (symbol-not-found → run `make check`; black window →
+  `WAYLAND_DEBUG=1`/`logs/jni_unimplemented.log`; EGL errors → `MESA_GL_VERSION_OVERRIDE`
+  notes; cache reset → `make clean`).
+- Every tool supports `--verbose`; all phases log to `logs/pbx-<phase>.log`.

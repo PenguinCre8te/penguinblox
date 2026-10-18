@@ -1,0 +1,561 @@
+/* Wayland backend: wl_surface + xdg-shell + wl_egl_window (EGLNativeWindowType). */
+#include "window.h"
+#include "anw_contract.h"
+
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <wayland-client.h>
+#include <wayland-egl.h>
+
+#include "xdg-shell-client-protocol.h"
+
+typedef struct {
+    struct wl_display *dpy;
+    struct wl_registry *reg;
+    struct wl_compositor *compositor;
+    struct xdg_wm_base *wm_base;
+    struct wl_seat *seat;
+    struct wl_pointer *pointer;
+    struct wl_keyboard *keyboard;
+    struct wl_touch *touch;
+    struct wl_surface *surface;
+    struct xdg_surface *xdg_surface;
+    struct xdg_toplevel *toplevel;
+    struct wl_egl_window *egl_win;
+    int configured;
+    int closed;
+    int pending_w, pending_h;
+    /* current pointer state */
+    float px, py;
+    int p_pressed;
+    int p_in_surface;
+    int f_mods;
+    float scale;
+} WlPriv;
+
+static uint32_t bind_version(uint32_t advertised, const struct wl_interface *known) {
+    return advertised < (uint32_t)known->version ? advertised : (uint32_t)known->version;
+}
+
+/* ---- input (wl_seat) ------------------------------------------------------
+ * The engine is touch-first (the fake JVM reports isTouchDevice=1/dpiScale=2),
+ * so pointer events are the primary source. We forward *raw* events and let
+ * loader/jni/input.c decide whether to translate them into the engine's touch
+ * or mouse entry points ($PBX_INPUT_MODE). */
+
+static const struct wl_seat_listener seat_listener;
+
+static int g_trace_input;
+
+static void trace_ev(const char *what, float x, float y, float dx, float dy,
+                     int id, int extra) {
+    if (g_trace_input)
+        fprintf(stderr, "[input] %s x=%.1f y=%.1f dx=%.1f dy=%.1f id=%d extra=%d\n",
+                what, x, y, dx, dy, id, extra);
+}
+
+/* Linux/evdev button codes (linux/input-event-codes.h, kept local to avoid a
+ * kernel-header dependency). */
+#define PBX_BTN_LEFT 0x110u
+#define PBX_BTN_RIGHT 0x111u
+#define PBX_BTN_MIDDLE 0x112u
+
+static void pointer_enter(void *data, struct wl_pointer *ptr, uint32_t serial,
+                          struct wl_surface *surf, wl_fixed_t sx, wl_fixed_t sy) {
+    (void)ptr; (void)serial;
+    WlPriv *p = data;
+    if (surf != p->surface) return;
+    p->p_in_surface = 1;
+    p->px = (float)wl_fixed_to_double(sx) * p->scale;
+    p->py = (float)wl_fixed_to_double(sy) * p->scale;
+    trace_ev("pointer.enter", p->px, p->py, 0, 0, 0, 0);
+    pbx_input_emit(&(PbxInputEvent){.kind = PBX_EV_POINTER_ENTER, .x = p->px, .y = p->py});
+}
+
+static void pointer_leave(void *data, struct wl_pointer *ptr, uint32_t serial,
+                          struct wl_surface *surf) {
+    (void)ptr; (void)serial;
+    WlPriv *p = data;
+    if (surf != p->surface) return;
+    p->p_in_surface = 0;
+    trace_ev("pointer.leave", p->px, p->py, 0, 0, 0, 0);
+    pbx_input_emit(&(PbxInputEvent){.kind = PBX_EV_POINTER_LEAVE, .x = p->px, .y = p->py});
+}
+
+static void pointer_motion(void *data, struct wl_pointer *ptr, uint32_t time,
+                           wl_fixed_t sx, wl_fixed_t sy) {
+    (void)ptr; (void)time;
+    WlPriv *p = data;
+    float nx = (float)wl_fixed_to_double(sx) * p->scale;
+    float ny = (float)wl_fixed_to_double(sy) * p->scale;
+    float dx = nx - p->px, dy = ny - p->py;
+    p->px = nx; p->py = ny;
+    trace_ev("pointer.motion", nx, ny, dx, dy, 0, p->p_pressed);
+    pbx_input_emit(&(PbxInputEvent){.kind = PBX_EV_POINTER_MOTION, .x = nx, .y = ny,
+                                    .dx = dx, .dy = dy, .pressed = p->p_pressed});
+}
+
+static void pointer_button(void *data, struct wl_pointer *ptr, uint32_t serial,
+                           uint32_t time, uint32_t button, uint32_t state) {
+    (void)ptr; (void)serial; (void)time;
+    WlPriv *p = data;
+    int down = (state == WL_POINTER_BUTTON_STATE_PRESSED);
+    int btn = 0;
+    if (button == PBX_BTN_RIGHT) btn = 1;
+    else if (button == PBX_BTN_MIDDLE) btn = 2;
+    else if (button != PBX_BTN_LEFT) btn = (int)(button & 0xff);
+    p->p_pressed = down;
+    trace_ev("pointer.button", p->px, p->py, 0, 0, btn, down);
+    pbx_input_emit(&(PbxInputEvent){.kind = PBX_EV_POINTER_BUTTON, .x = p->px, .y = p->py,
+                                    .button = btn, .pressed = down});
+}
+
+static void pointer_axis(void *data, struct wl_pointer *ptr, uint32_t time,
+                         uint32_t axis, wl_fixed_t value) {
+    (void)ptr; (void)time;
+    WlPriv *p = data;
+    float v = (float)wl_fixed_to_double(value);
+    float dx = 0, dy = 0;
+    if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) dx = v;
+    else dy = v;
+    trace_ev("pointer.axis", p->px, p->py, dx, dy, 0, 0);
+    pbx_input_emit(&(PbxInputEvent){.kind = PBX_EV_POINTER_WHEEL, .x = p->px, .y = p->py,
+                                    .dx = dx, .dy = dy});
+}
+
+static void pointer_frame(void *data, struct wl_pointer *ptr) { (void)data; (void)ptr; }
+static void pointer_axis_source(void *data, struct wl_pointer *ptr, uint32_t src) {
+    (void)data; (void)ptr; (void)src;
+}
+static void pointer_axis_stop(void *data, struct wl_pointer *ptr, uint32_t time, uint32_t axis) {
+    (void)data; (void)ptr; (void)time; (void)axis;
+}
+static void pointer_axis_discrete(void *data, struct wl_pointer *ptr, uint32_t axis, int32_t d) {
+    (void)data; (void)ptr; (void)axis; (void)d;
+}
+static void pointer_axis_value120(void *data, struct wl_pointer *ptr, uint32_t axis, int32_t v) {
+    (void)data; (void)ptr; (void)axis; (void)v;
+}
+static void pointer_axis_relative_direction(void *data, struct wl_pointer *ptr, uint32_t axis, uint32_t dir) {
+    (void)data; (void)ptr; (void)axis; (void)dir;
+}
+
+static const struct wl_pointer_listener pointer_listener = {
+    .enter = pointer_enter,
+    .leave = pointer_leave,
+    .motion = pointer_motion,
+    .button = pointer_button,
+    .axis = pointer_axis,
+    .frame = pointer_frame,
+    .axis_source = pointer_axis_source,
+    .axis_stop = pointer_axis_stop,
+    .axis_discrete = pointer_axis_discrete,
+    .axis_value120 = pointer_axis_value120,
+    .axis_relative_direction = pointer_axis_relative_direction,
+};
+
+static void touch_down(void *data, struct wl_touch *t, uint32_t serial, uint32_t time,
+                       struct wl_surface *surf, int32_t id, wl_fixed_t x, wl_fixed_t y) {
+    (void)t; (void)serial; (void)time;
+    WlPriv *p = data;
+    if (surf && surf != p->surface) return;
+    float fx = (float)wl_fixed_to_double(x) * p->scale;
+    float fy = (float)wl_fixed_to_double(y) * p->scale;
+    trace_ev("touch.down", fx, fy, 0, 0, id, 0);
+    pbx_input_emit(&(PbxInputEvent){.kind = PBX_EV_TOUCH, .action = PBX_ACT_DOWN,
+                                    .x = fx, .y = fy, .pointer_id = id});
+}
+
+static void touch_up(void *data, struct wl_touch *t, uint32_t serial, uint32_t time, int32_t id) {
+    (void)t; (void)serial; (void)time;
+    WlPriv *p = data;
+    trace_ev("touch.up", p->px, p->py, 0, 0, id, 0);
+    pbx_input_emit(&(PbxInputEvent){.kind = PBX_EV_TOUCH, .action = PBX_ACT_UP,
+                                    .x = p->px, .y = p->py, .pointer_id = id});
+}
+
+static void touch_motion(void *data, struct wl_touch *t, uint32_t time, int32_t id,
+                         wl_fixed_t x, wl_fixed_t y) {
+    (void)t; (void)time;
+    WlPriv *p = data;
+    float fx = (float)wl_fixed_to_double(x) * p->scale;
+    float fy = (float)wl_fixed_to_double(y) * p->scale;
+    trace_ev("touch.motion", fx, fy, 0, 0, id, 0);
+    pbx_input_emit(&(PbxInputEvent){.kind = PBX_EV_TOUCH, .action = PBX_ACT_MOVE,
+                                    .x = fx, .y = fy, .pointer_id = id});
+}
+
+static void touch_frame(void *data, struct wl_touch *t) { (void)data; (void)t; }
+
+static void touch_cancel(void *data, struct wl_touch *t) {
+    (void)t;
+    WlPriv *p = data;
+    trace_ev("touch.cancel", p->px, p->py, 0, 0, 0, 0);
+    pbx_input_emit(&(PbxInputEvent){.kind = PBX_EV_TOUCH, .action = PBX_ACT_CANCEL,
+                                    .x = p->px, .y = p->py});
+}
+
+static void touch_shape(void *data, struct wl_touch *t, int32_t id, wl_fixed_t a, wl_fixed_t b) {
+    (void)data; (void)t; (void)id; (void)a; (void)b;
+}
+static void touch_orientation(void *data, struct wl_touch *t, int32_t id, wl_fixed_t o) {
+    (void)data; (void)t; (void)id; (void)o;
+}
+
+static const struct wl_touch_listener touch_listener = {
+    .down = touch_down,
+    .up = touch_up,
+    .motion = touch_motion,
+    .frame = touch_frame,
+    .cancel = touch_cancel,
+    .shape = touch_shape,
+    .orientation = touch_orientation,
+};
+
+static void keyboard_keymap(void *data, struct wl_keyboard *kb, uint32_t format,
+                            int32_t fd, uint32_t size) {
+    (void)data; (void)kb; (void)format; (void)size;
+    /* We never translate keysym->text: the engine needs raw keycodes. */
+    if (fd >= 0) close(fd);
+}
+
+static void keyboard_enter(void *data, struct wl_keyboard *kb, uint32_t serial,
+                           struct wl_surface *surf, struct wl_array *keys) {
+    (void)kb; (void)serial; (void)keys;
+    WlPriv *p = data;
+    if (surf != p->surface) return;
+    trace_ev("kb.enter", 0, 0, 0, 0, 0, 0);
+    pbx_input_emit(&(PbxInputEvent){.kind = PBX_EV_FOCUS, .pressed = 1});
+}
+
+static void keyboard_leave(void *data, struct wl_keyboard *kb, uint32_t serial,
+                           struct wl_surface *surf) {
+    (void)kb; (void)serial;
+    WlPriv *p = data;
+    if (surf != p->surface) return;
+    trace_ev("kb.leave", 0, 0, 0, 0, 0, 0);
+    pbx_input_emit(&(PbxInputEvent){.kind = PBX_EV_FOCUS, .pressed = 0});
+}
+
+static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t time,
+                         uint32_t key, uint32_t state) {
+    (void)kb; (void)serial; (void)time;
+    WlPriv *p = data;
+    int down = (state == WL_KEYBOARD_KEY_STATE_PRESSED);
+    int repeat = (state == WL_KEYBOARD_KEY_STATE_REPEATED);
+    trace_ev("kb.key", 0, 0, 0, 0, (int)key, down);
+    pbx_input_emit(&(PbxInputEvent){.kind = PBX_EV_KEY, .key = key,
+                                    .pressed = down, .repeat = repeat});
+    p->f_mods = p->f_mods; /* modifiers arrive separately */
+}
+
+static void keyboard_modifiers(void *data, struct wl_keyboard *kb, uint32_t serial,
+                               uint32_t depressed, uint32_t latched,
+                               uint32_t locked, uint32_t group) {
+    (void)kb; (void)serial; (void)latched; (void)locked; (void)group;
+    WlPriv *p = data;
+    p->f_mods = (int)depressed;
+}
+
+static void keyboard_repeat_info(void *data, struct wl_keyboard *kb, int32_t rate, int32_t delay) {
+    (void)data; (void)kb; (void)rate; (void)delay;
+}
+
+static const struct wl_keyboard_listener keyboard_listener = {
+    .keymap = keyboard_keymap,
+    .enter = keyboard_enter,
+    .leave = keyboard_leave,
+    .key = keyboard_key,
+    .modifiers = keyboard_modifiers,
+    .repeat_info = keyboard_repeat_info,
+};
+
+static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps) {
+    WlPriv *p = data;
+    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !p->pointer) {
+        p->pointer = wl_seat_get_pointer(seat);
+        wl_pointer_add_listener(p->pointer, &pointer_listener, p);
+    } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && p->pointer) {
+        wl_pointer_release(p->pointer);
+        p->pointer = NULL;
+    }
+    if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !p->keyboard) {
+        p->keyboard = wl_seat_get_keyboard(seat);
+        wl_keyboard_add_listener(p->keyboard, &keyboard_listener, p);
+    } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && p->keyboard) {
+        wl_keyboard_release(p->keyboard);
+        p->keyboard = NULL;
+    }
+    if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !p->touch) {
+        p->touch = wl_seat_get_touch(seat);
+        wl_touch_add_listener(p->touch, &touch_listener, p);
+    } else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && p->touch) {
+        wl_touch_release(p->touch);
+        p->touch = NULL;
+    }
+}
+
+static void seat_name(void *data, struct wl_seat *seat, const char *name) {
+    (void)data; (void)seat;
+    fprintf(stderr, "[wayland] seat: %s\n", name ? name : "(unnamed)");
+}
+
+static const struct wl_seat_listener seat_listener = {
+    .capabilities = seat_capabilities,
+    .name = seat_name,
+};
+
+/* ---- listeners ---- */
+
+static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
+                            const char *iface, uint32_t version) {
+    WlPriv *p = data;
+    if (strcmp(iface, wl_compositor_interface.name) == 0 && !p->compositor) {
+        p->compositor = wl_registry_bind(reg, name, &wl_compositor_interface,
+                                         bind_version(version, &wl_compositor_interface));
+    } else if (strcmp(iface, xdg_wm_base_interface.name) == 0 && !p->wm_base) {
+        p->wm_base = wl_registry_bind(reg, name, &xdg_wm_base_interface,
+                                      bind_version(version, &xdg_wm_base_interface));
+    } else if (strcmp(iface, wl_seat_interface.name) == 0 && !p->seat) {
+        p->seat = wl_registry_bind(reg, name, &wl_seat_interface,
+                                   bind_version(version, &wl_seat_interface));
+        wl_seat_add_listener(p->seat, &seat_listener, p);
+    }
+}
+
+static void registry_global_remove(void *data, struct wl_registry *reg,
+                                   uint32_t name) {
+    (void)data; (void)reg; (void)name;
+}
+
+static const struct wl_registry_listener registry_listener = {
+    .global = registry_global,
+    .global_remove = registry_global_remove,
+};
+
+static void wm_base_ping(void *data, struct xdg_wm_base *wm, uint32_t serial) {
+    (void)data;
+    xdg_wm_base_pong(wm, serial);
+}
+
+static const struct xdg_wm_base_listener wm_base_listener = {
+    .ping = wm_base_ping,
+};
+
+static void xdg_surface_configure(void *data, struct xdg_surface *xs,
+                                  uint32_t serial) {
+    WlPriv *p = data;
+    xdg_surface_ack_configure(xs, serial);
+    p->configured = 1;
+}
+
+static const struct xdg_surface_listener xdg_surface_listener = {
+    .configure = xdg_surface_configure,
+};
+
+static void toplevel_configure(void *data, struct xdg_toplevel *tl,
+                               int32_t width, int32_t height,
+                               struct wl_array *states) {
+    (void)tl; (void)states;
+    WlPriv *p = data;
+    if (width > 0 && height > 0) {
+        p->pending_w = width;
+        p->pending_h = height;
+    }
+}
+
+static void toplevel_close(void *data, struct xdg_toplevel *tl) {
+    (void)tl;
+    WlPriv *p = data;
+    p->closed = 1;
+    fprintf(stderr, "[wayland] toplevel close requested\n");
+    pbx_want_quit = 1;
+}
+
+static void toplevel_configure_bounds(void *data, struct xdg_toplevel *tl,
+                                      int32_t width, int32_t height) {
+    (void)data; (void)tl; (void)width; (void)height;
+}
+
+static void toplevel_wm_capabilities(void *data, struct xdg_toplevel *tl,
+                                     struct wl_array *caps) {
+    (void)data; (void)tl; (void)caps;
+}
+
+static const struct xdg_toplevel_listener toplevel_listener = {
+    .configure = toplevel_configure,
+    .close = toplevel_close,
+    .configure_bounds = toplevel_configure_bounds,
+    .wm_capabilities = toplevel_wm_capabilities,
+};
+
+/* ---- backend ops ---- */
+
+static int wl_open(PbxWindowBackend *self, int w, int h, const char *title) {
+    WlPriv *p = calloc(1, sizeof *p);
+    if (!p) return -1;
+
+    /* The engine's UI hit-tests in logical units: the client divides pointer
+     * coordinates by the display density before handing them to the natives.
+     * Window events arrive in physical pixels, so default to 1/dpiScale. */
+    const char *sc = getenv("PBX_INPUT_SCALE");
+    if (sc && *sc) {
+        p->scale = (float)atof(sc);
+    } else {
+        const char *ds = getenv("PBX_DPI_SCALE");
+        float dpi = ds && *ds ? (float)atof(ds) : 2.0f;
+        p->scale = dpi > 0 ? 1.0f / dpi : 1.0f;
+    }
+    if (p->scale <= 0) p->scale = 1.0f;
+    g_trace_input = getenv("PBX_TRACE_INPUT") != NULL;
+
+    p->dpy = wl_display_connect(NULL);
+    if (!p->dpy) {
+        fprintf(stderr, "[wayland] wl_display_connect failed (WAYLAND_DISPLAY=%s)\n",
+                getenv("WAYLAND_DISPLAY") ? getenv("WAYLAND_DISPLAY") : "(unset)");
+        free(p);
+        return -1;
+    }
+    p->reg = wl_display_get_registry(p->dpy);
+    wl_registry_add_listener(p->reg, &registry_listener, p);
+    wl_display_roundtrip(p->dpy); /* registry globals */
+
+    if (!p->compositor || !p->wm_base) {
+        fprintf(stderr, "[wayland] missing globals (compositor=%p wm_base=%p)\n",
+                (void *)p->compositor, (void *)p->wm_base);
+        wl_registry_destroy(p->reg);
+        wl_display_disconnect(p->dpy);
+        free(p);
+        return -1;
+    }
+    xdg_wm_base_add_listener(p->wm_base, &wm_base_listener, p);
+
+    p->surface = wl_compositor_create_surface(p->compositor);
+    p->xdg_surface = xdg_wm_base_get_xdg_surface(p->wm_base, p->surface);
+    xdg_surface_add_listener(p->xdg_surface, &xdg_surface_listener, p);
+    p->toplevel = xdg_surface_get_toplevel(p->xdg_surface);
+    xdg_toplevel_add_listener(p->toplevel, &toplevel_listener, p);
+    xdg_toplevel_set_title(p->toplevel, title ? title : "PenguinBlox");
+    xdg_toplevel_set_app_id(p->toplevel, "penguinblox");
+    wl_surface_commit(p->surface);
+
+    /* first configure */
+    wl_display_roundtrip(p->dpy);
+
+    p->egl_win = wl_egl_window_create(p->surface, w, h);
+    if (!p->egl_win) {
+        fprintf(stderr, "[wayland] wl_egl_window_create failed\n");
+        return -1;
+    }
+
+    self->priv = p;
+    self->native = p->egl_win;
+    self->native_display = p->dpy;
+    self->width = w;
+    self->height = h;
+    fprintf(stderr, "[wayland] window ready %dx%d (configured=%d)\n", w, h,
+            p->configured);
+    return 0;
+}
+
+static int wl_wait_mapped(PbxWindowBackend *self, int timeout_ms) {
+    WlPriv *p = self->priv;
+    int elapsed = 0;
+    while (p && !p->configured && elapsed < timeout_ms) {
+        struct pollfd pfd = {.fd = wl_display_get_fd(p->dpy), .events = POLLIN};
+        if (poll(&pfd, 1, 50) > 0) wl_display_dispatch(p->dpy);
+        else wl_display_flush(p->dpy);
+        elapsed += 50;
+    }
+    return (p && p->configured) ? 0 : -1;
+}
+
+static int wl_dispatch(PbxWindowBackend *self, int timeout_ms) {
+    WlPriv *p = self->priv;
+    if (!p) return 0;
+
+    wl_display_flush(p->dpy);
+
+    /* Mesa's EGL (and therefore the engine's render thread) shares this
+     * wl_display connection, so plain wl_display_dispatch() can block forever
+     * waiting for data that Mesa's read already drained. Use the prepared-read
+     * pattern instead: never block inside libwayland, and never read the socket
+     * while another thread owns the read token. */
+    if (wl_display_prepare_read(p->dpy) == 0) {
+        struct pollfd pfd = {.fd = wl_display_get_fd(p->dpy), .events = POLLIN};
+        int pr = poll(&pfd, 1, timeout_ms);
+        if (pr > 0) {
+            if (wl_display_read_events(p->dpy) < 0) {
+                fprintf(stderr, "[wayland] read error\n");
+                pbx_want_quit = 1;
+                return 0;
+            }
+        } else {
+            wl_display_cancel_read(p->dpy);
+        }
+    } else {
+        /* Another thread is the reader: it feeds the default queue for us, so
+         * just wait and drain below. */
+        struct pollfd none = {.fd = -1, .events = 0};
+        poll(&none, 0, timeout_ms);
+    }
+
+    if (wl_display_dispatch_pending(p->dpy) < 0) {
+        fprintf(stderr, "[wayland] dispatch error\n");
+        pbx_want_quit = 1;
+        return 0;
+    }
+
+    int resized = 0;
+    if (p->pending_w > 0 && p->pending_h > 0 &&
+        (p->pending_w != self->width || p->pending_h != self->height)) {
+        self->width = p->pending_w;
+        self->height = p->pending_h;
+        if (p->egl_win) wl_egl_window_resize(p->egl_win, self->width, self->height, 0, 0);
+        pbx_anw_resize(self->width, self->height);
+        resized = 1;
+    }
+    return resized;
+}
+
+static void wl_resize_egl(PbxWindowBackend *self, int w, int h) {
+    WlPriv *p = self->priv;
+    if (p && p->egl_win) {
+        wl_egl_window_resize(p->egl_win, w, h, 0, 0);
+        self->width = w;
+        self->height = h;
+    }
+}
+
+static void wl_close(PbxWindowBackend *self) {
+    WlPriv *p = self->priv;
+    if (!p) return;
+    if (p->egl_win) wl_egl_window_destroy(p->egl_win);
+    if (p->toplevel) xdg_toplevel_destroy(p->toplevel);
+    if (p->xdg_surface) xdg_surface_destroy(p->xdg_surface);
+    if (p->surface) wl_surface_destroy(p->surface);
+    if (p->pointer) wl_pointer_release(p->pointer);
+    if (p->keyboard) wl_keyboard_release(p->keyboard);
+    if (p->touch) wl_touch_release(p->touch);
+    if (p->seat) wl_seat_release(p->seat);
+    if (p->wm_base) xdg_wm_base_destroy(p->wm_base);
+    if (p->compositor) wl_compositor_destroy(p->compositor);
+    if (p->reg) wl_registry_destroy(p->reg);
+    if (p->dpy) wl_display_disconnect(p->dpy);
+    free(p);
+    self->priv = NULL;
+}
+
+static PbxWindowBackend g_wayland = {
+    .name = "wayland",
+    .open = wl_open,
+    .wait_mapped = wl_wait_mapped,
+    .dispatch = wl_dispatch,
+    .resize_egl = wl_resize_egl,
+    .close = wl_close,
+};
+
+PbxWindowBackend *pbx_wayland_backend(void) { return &g_wayland; }

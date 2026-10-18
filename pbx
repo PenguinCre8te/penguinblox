@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""PenguinBlox CLI: the single entry point for the whole pipeline.
+
+  ./pbx fetch | extract | patch | build | compat | check | all
+  ./pbx run [-- args...]     build the loader window and start the engine
+  ./pbx join <placeId>       start a game directly (skip the UI)
+  ./pbx probe                dlopen + JNI_OnLoad only (no window)
+  ./pbx inspect              list JNI entry points of the patched lib
+  ./pbx status               show which pipeline artefacts exist
+  ./pbx clean                remove build artefacts (keeps the APK)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import re
+import struct
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "tools"))
+
+from common import axml_version_name, ensure_dir, load_config, resolve  # noqa: E402
+
+SETTINGS_URL = "https://clientsettingscdn.roblox.com/v2/settings/application/AndroidApp"
+SETTINGS_CACHE = "workspace/cache/clientsettings.json"
+SETTINGS_SIG_CACHE = "workspace/cache/clientsettings.sig"
+BTID_FILE = "workspace/data/auth/browsertrackerid.txt"
+
+
+def step_fetch() -> None:
+    import fetch_apk
+
+    fetch_apk.fetch()
+
+
+def step_extract() -> None:
+    import extract_apk
+
+    extract_apk.extract()
+
+
+def step_patch() -> None:
+    import patch_elf
+
+    patch_elf.patch()
+
+
+def step_build() -> None:
+    build = resolve("build")
+    src = resolve("runtime")
+    jobs = str(os.cpu_count() or 4)
+    subprocess.run(["cmake", "-S", str(src), "-B", str(build)], check=True)
+    subprocess.run(
+        ["cmake", "--build", str(build), "-j", jobs],
+        check=True,
+        env={**os.environ},
+    )
+
+
+def step_compat() -> int:
+    import gen_compat
+
+    return gen_compat.run()
+
+
+def step_check() -> int:
+    import check_compat
+
+    return check_compat.run_check()
+
+
+def step_inspect() -> int:
+    import inspect_entrypoints
+
+    return inspect_entrypoints.main([])
+
+
+def step_status() -> None:
+    """Print what of the pipeline has already been produced."""
+    import shutil
+
+    cfg = load_config()
+    rows = [
+        ("apk in cache", resolve("workspace/cache/apk")),
+        ("apk extracted", resolve("workspace/apk/lib/arm64-v8a/libroblox.so")),
+        ("engine patched", resolve("workspace/patched/lib/arm64-v8a/libroblox.so")),
+        ("compat dir", resolve("workspace/compat")),
+        ("loader built", resolve("workspace/bin/loader")),
+        ("compat report", resolve("logs/compat-report.json")),
+    ]
+    print(f"root: {ROOT}")
+    for label, path in rows:
+        rel = path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
+        print(f"  {'ok ' if path.exists() else '-- '} {label:<16} {rel}")
+    state = resolve("workspace/cache/state.json")
+    if state.is_file():
+        try:
+            data = json.loads(state.read_text())
+            rec = data["apks"][data["latest"]]
+            print(f"  version: {rec.get('version')}  sha256: {str(rec.get('sha256'))[:16]}…")
+        except (KeyError, ValueError, json.JSONDecodeError):
+            pass
+    print(f"  display: {cfg['runtime'].get('display')}  "
+          f"window: {cfg['runtime']['window_width']}x{cfg['runtime']['window_height']}")
+
+
+def step_clean() -> None:
+    """Remove generated build artefacts (keeps the downloaded/extracted APK)."""
+    import shutil
+
+    for rel in ("build", "workspace/bin", "workspace/compat"):
+        p = resolve(rel)
+        if p.exists():
+            shutil.rmtree(p, ignore_errors=True)
+            print(f"removed {rel}")
+
+
+def roblox_version() -> str:
+    """The Roblox *versionName* reported to the engine.
+
+    The Android client feeds BuildConfig.VERSION_NAME ("2.742.1059") to
+    NativeSettingsInterface.nativeSetRobloxVersion, and the game server drops
+    clients whose version it cannot match (Error 257, "authentication failure
+    ... please upgrade").  Note the APK file name carries a different string:
+    apkmirror names files "<versionName>-<versionCode>", so the tag after the
+    dash must never reach the engine.
+    """
+    manifest = resolve("workspace/apk/AndroidManifest.xml")
+    if manifest.is_file():
+        try:
+            name = axml_version_name(manifest.read_bytes())
+            if name:
+                return name
+        except (OSError, ValueError, IndexError, struct.error):
+            pass
+    m = re.search(r"_(\d[\d.]*)-\d+_", " ".join(p.name for p in resolve("workspace/cache/apk").glob("*.apk")))
+    return m.group(1) if m else "0.0.0.0"
+
+
+def resolved_backend() -> str:
+    """Backend to use: an explicit PBX_BACKEND wins over config `display`."""
+    return os.environ.get("PBX_BACKEND") or load_config()["runtime"].get("display", "auto")
+
+
+def client_settings() -> tuple[Path, str] | None:
+    """Fetch (and cache) the client-settings document the Android app hands the engine.
+
+    The Java layer performs a ClientSettingsRequest and passes the response body
+    plus the X-Signature-Ed25519 header to
+    NativeGLInterface.nativeInitClientSettings.  That document holds the whole
+    server-side configuration of the client -- the join transport rollout, prefetch
+    limits, FFlags.  Without it every setting keeps its compiled-in default, which
+    makes the client fall back to the legacy RakNet join path that the game server
+    rejects (disconnect reason 257, "authentication failure").
+    """
+    path = resolve(SETTINGS_CACHE)
+    sig_path = resolve(SETTINGS_SIG_CACHE)
+    fresh = (path.is_file() and (time.time() - path.stat().st_mtime) < 6 * 3600)
+    if not fresh:
+        try:
+            req = urllib.request.Request(
+                SETTINGS_URL,
+                headers={"User-Agent": f"Roblox/Android/{roblox_version()}"},
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                body = resp.read()
+                sig = resp.headers.get("x-signature-ed25519", "")
+            json.loads(body)  # reject an error page that parsed as 200
+            ensure_dir(path.parent)
+            path.write_bytes(body)
+            sig_path.write_text(sig)
+        except Exception as exc:  # offline: fall back to whatever is cached
+            print(f"warning: could not fetch client settings ({exc})", file=sys.stderr)
+    if not path.is_file():
+        return None
+    sig = sig_path.read_text().strip() if sig_path.is_file() else ""
+    return path, sig
+
+
+def browser_tracker_id() -> str:
+    """A stable per-install browser tracker id, kept next to the session.
+
+    The Android Java layer keeps this id in app storage and mirrors it into the
+    RBXEventTrackerV2 cookie; the engine copies it into its HTTP "request
+    context", and endpoints such as `user-settings-api/v1/user-settings` reject
+    requests without it (400, "Request Context BrowserTrackerID is missing").
+    This runtime has neither a WebView nor Java app storage, so the id is
+    generated once and persisted here.
+    """
+    path = resolve(BTID_FILE)
+    if path.is_file():
+        v = path.read_text().strip()
+        if v.isdigit():
+            return v
+    v = str(random.randrange(10**17, 10**18))
+    ensure_dir(path.parent)
+    path.write_text(v + "\n")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return v
+
+
+def loader_env(boot_level: str) -> dict[str, str]:
+    cfg = load_config()
+    env = dict(os.environ)
+    compat = resolve("workspace/compat")
+    env["LD_LIBRARY_PATH"] = (
+        str(compat) + ((":" + env["LD_LIBRARY_PATH"]) if env.get("LD_LIBRARY_PATH") else "")
+    )
+    env["PBX_ROOT"] = str(ROOT)
+    # setdefault: an explicit PBX_BACKEND/PBX_BOOT_LEVEL in the environment wins
+    # over the config file and the command's own default.
+    env.setdefault("PBX_BACKEND", cfg["runtime"].get("display", "auto"))
+    env["PBX_ROBLOX_VERSION"] = roblox_version()
+    env.setdefault("PBX_BOOT_LEVEL", boot_level)
+    # An explicit PBX_CLIENT_SETTINGS (inline JSON) is a debug override and wins
+    # over the fetched document inside the loader.
+    if not env.get("PBX_CLIENT_SETTINGS"):
+        cs = client_settings()
+        if cs:
+            env["PBX_CLIENT_SETTINGS_FILE"] = str(cs[0])
+            env["PBX_CLIENT_SETTINGS_SIG"] = cs[1]
+    env.setdefault("PBX_BROWSER_TRACKER_ID", browser_tracker_id())
+    return env
+
+
+JOIN_OPTS = {
+    "universe": "PBX_JOIN_UNIVERSE",
+    "user": "PBX_JOIN_USER",
+    "username": "PBX_JOIN_USERNAME",
+    "at": "PBX_JOIN_AT",
+    "type": "PBX_JOIN_TYPE",
+    "access-code": "PBX_JOIN_ACCESS_CODE",
+    "link-code": "PBX_JOIN_LINK_CODE",
+    "launch-data": "PBX_JOIN_LAUNCH_DATA",
+}
+
+
+def step_join(args: list[str]) -> None:
+    """`./pbx join <placeId>`: boot the client and start a game directly.
+
+    On Android the join is a Java action: the activity builds
+    com.roblox.engine.jni.autovalue.StartGameParams and calls
+    NativeGLInterface.nativeAppBridgeV2StartGameWithParam(params).  The loader
+    plays Java, so this command hands the engine the very same params object —
+    no UI interaction needed (straight to the loading screen, like a deeplink
+    launch).
+
+    Extra options are `key=value`: universe=, user=, username=, at=<seconds>,
+    type=, access-code=, link-code=, launch-data=.  Anything else is passed
+    through to the loader (e.g. `-- --probe`).
+    """
+    if not args:
+        raise SystemExit("join: usage: ./pbx join <placeId> [universe=N user=N at=S ...]")
+    place = args.pop(0)
+    if not place.isdigit():
+        raise SystemExit(f"join: placeId must be a number (got {place!r})")
+    os.environ["PBX_JOIN_PLACE"] = place
+    for kv in list(args):
+        if "=" not in kv or kv.startswith("-"):
+            continue
+        key, value = kv.split("=", 1)
+        env_name = JOIN_OPTS.get(key)
+        if env_name is None:
+            raise SystemExit(f"join: unknown option {key!r} (try one of {', '.join(JOIN_OPTS)})")
+        os.environ[env_name] = value
+        args.remove(kv)
+    step_run(args, probe=False)
+
+
+def step_run(loader_args: list[str], probe: bool) -> None:
+    cfg = load_config()
+    exe = resolve("workspace/bin/loader")
+    if not exe.is_file():
+        raise SystemExit("run: loader not built — ./pbx build first")
+    if not resolve("workspace/compat").is_dir():
+        raise SystemExit("run: compat dir missing — ./pbx compat first")
+    cmd = [str(exe), "--backend", resolved_backend(),
+           "--size", f'{cfg["runtime"]["window_width"]}x{cfg["runtime"]["window_height"]}',
+           "--title", cfg["runtime"].get("window_title", "PenguinBlox")]
+    if probe:
+        cmd.append("--probe")
+    cmd += loader_args
+    # exec (rather than fork+wait) so the loader inherits our process group and
+    # receives signals such as `timeout`'s SIGTERM directly; otherwise the
+    # engine survives `timeout 30 ./pbx run` as an orphan and keeps a Wayland
+    # window (and its engine data-dir lock) alive.
+    # `run` boots all the way to the render view (level 5); `probe` stops after
+    # the settings/bootstrap natives (level 2) since it never opens a window.
+    os.chdir(str(ROOT))
+    os.execvpe(cmd[0], cmd, loader_env("2" if probe else "5"))
+
+
+ALL = [("fetch", step_fetch), ("extract", step_extract), ("patch", step_patch),
+       ("build", step_build), ("compat", step_compat), ("check", step_check)]
+def main(argv: list[str]) -> None:
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        raise SystemExit(0 if argv else 2)
+    cmd, rest = argv[0], argv[1:]
+
+    if cmd == "all":
+        for name, fn in ALL:
+            print(f"==> {name}", file=sys.stderr)
+            rc = fn()
+            if rc:
+                raise SystemExit(rc)
+        return
+
+    dispatch = {name: fn for name, fn in ALL}
+    dispatch["inspect"] = step_inspect
+    dispatch["status"] = step_status
+    dispatch["clean"] = step_clean
+    if cmd == "run":
+        step_run(rest, probe=False)
+    elif cmd == "join":
+        step_join(rest)
+    elif cmd == "probe":
+        step_run(rest, probe=True)
+    elif cmd in dispatch:
+        raise SystemExit(dispatch[cmd]() or 0)
+    else:
+        print(f"unknown command: {cmd}\n\n{__doc__.strip()}", file=sys.stderr)
+        raise SystemExit(2)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

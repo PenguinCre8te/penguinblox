@@ -1,0 +1,145 @@
+cmake_minimum_required(VERSION 3.16)
+project(penguinblox C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_EXTENSIONS ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
+add_compile_options(-g -fno-strict-aliasing -Wall -Wno-unused-parameter)
+
+set(PBX_ROOT ${CMAKE_SOURCE_DIR}/..)
+set(SHIM_OUT ${PBX_ROOT}/build/shims)
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${SHIM_OUT})
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PBX_ROOT}/workspace/bin)
+
+# ---- JNI headers (OpenJDK on the host) ----
+file(GLOB _java_homes /usr/lib/jvm/*)
+set(JNI_INCLUDE_DIR "")
+foreach(h ${_java_homes})
+  if(EXISTS ${h}/include/jni.h)
+    set(JNI_INCLUDE_DIR ${h}/include)
+    break()
+  endif()
+endforeach()
+if(NOT JNI_INCLUDE_DIR)
+  message(FATAL_ERROR "jni.h not found under /usr/lib/jvm — install a JDK")
+endif()
+message(STATUS "JNI include: ${JNI_INCLUDE_DIR}")
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(WAYLAND REQUIRED wayland-client wayland-egl)
+pkg_check_modules(X11 REQUIRED x11)
+
+# ---- xdg-shell protocol code generation ----
+find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
+set(XDG_SHELL_XML "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml")
+if(NOT EXISTS ${XDG_SHELL_XML})
+  message(FATAL_ERROR "xdg-shell.xml not found (install wayland-protocols)")
+endif()
+set(GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/gen)
+file(MAKE_DIRECTORY ${GEN_DIR})
+add_custom_command(
+  OUTPUT ${GEN_DIR}/xdg-shell-client-protocol.h
+  COMMAND ${WAYLAND_SCANNER} client-header ${XDG_SHELL_XML}
+          ${GEN_DIR}/xdg-shell-client-protocol.h
+  DEPENDS ${XDG_SHELL_XML})
+add_custom_command(
+  OUTPUT ${GEN_DIR}/xdg-shell-protocol.c
+  COMMAND ${WAYLAND_SCANNER} private-code ${XDG_SHELL_XML}
+          ${GEN_DIR}/xdg-shell-protocol.c
+  DEPENDS ${XDG_SHELL_XML})
+
+# ---- shims (each must carry the right SONAME) ----
+function(pbx_shim name)
+  add_library(${name} SHARED ${ARGN})
+  set_target_properties(${name} PROPERTIES
+    PREFIX "lib"
+    OUTPUT_NAME ${name}
+    LIBRARY_OUTPUT_DIRECTORY ${SHIM_OUT})
+  target_compile_options(${name} PRIVATE -fno-strict-aliasing)
+  target_link_options(${name} PRIVATE "LINKER:-soname,lib${name}.so")
+  target_include_directories(${name} PRIVATE ${CMAKE_SOURCE_DIR}/shims/common)
+endfunction()
+
+pbx_shim(log shims/liblog/log.c)
+set_target_properties(log PROPERTIES OUTPUT_NAME log) # liblog.so
+
+add_library(android SHARED
+  shims/libandroid/assets.c
+  shims/libandroid/anw.c
+  shims/libandroid/looper.c
+  shims/libandroid/config.c
+  shims/libandroid/system.c)
+set_target_properties(android PROPERTIES PREFIX "lib" OUTPUT_NAME android
+  LIBRARY_OUTPUT_DIRECTORY ${SHIM_OUT})
+target_compile_options(android PRIVATE -fno-strict-aliasing)
+target_link_options(android PRIVATE "LINKER:-soname,libandroid.so")
+target_include_directories(android PRIVATE ${CMAKE_SOURCE_DIR}/shims/common)
+target_link_libraries(android PRIVATE dl)
+
+pbx_shim(mediandk shims/libmediandk/mediandk.c)
+set_target_properties(mediandk PROPERTIES OUTPUT_NAME mediandk)
+
+add_library(jnigraphics SHARED shims/libjnigraphics/jnigraphics.c)
+set_target_properties(jnigraphics PROPERTIES
+  PREFIX "lib" OUTPUT_NAME jnigraphics
+  LIBRARY_OUTPUT_DIRECTORY ${SHIM_OUT})
+target_link_options(jnigraphics PRIVATE "LINKER:-soname,libjnigraphics.so")
+target_include_directories(jnigraphics PRIVATE ${JNI_INCLUDE_DIR} ${JNI_INCLUDE_DIR}/linux)
+
+add_library(EGL SHARED shims/libEGL/eglwrap.c)
+set_target_properties(EGL PROPERTIES
+  PREFIX "lib" OUTPUT_NAME EGL
+  LIBRARY_OUTPUT_DIRECTORY ${SHIM_OUT})
+target_link_options(EGL PRIVATE "LINKER:-soname,libEGL.so")
+target_include_directories(EGL PRIVATE ${CMAKE_SOURCE_DIR}/shims/common)
+target_link_libraries(EGL PRIVATE dl)
+
+add_library(OpenSLES SHARED shims/libOpenSLES/empty.c)
+set_target_properties(OpenSLES PROPERTIES
+  PREFIX "lib" OUTPUT_NAME OpenSLES
+  LIBRARY_OUTPUT_DIRECTORY ${SHIM_OUT})
+target_link_options(OpenSLES PRIVATE "LINKER:-soname,libOpenSLES.so")
+
+add_library(OpenMAXAL SHARED shims/libOpenMAXAL/empty.c)
+set_target_properties(OpenMAXAL PROPERTIES
+  PREFIX "lib" OUTPUT_NAME OpenMAXAL
+  LIBRARY_OUTPUT_DIRECTORY ${SHIM_OUT})
+target_link_options(OpenMAXAL PRIVATE "LINKER:-soname,libOpenMAXAL.so")
+
+# ---- loader ----
+add_executable(penguinblox-loader
+  loader/main.c
+  loader/bionic_compat.c
+  loader/signal_compat.c
+  loader/jni/fake_jvm.c
+  loader/jni/stubs.c
+  loader/jni/bootstrap.c
+  loader/jni/app_bridge.c
+  loader/jni/join.c
+  loader/jni/flags.c
+  loader/jni/input.c
+  loader/window/x11.c
+  loader/window/wayland.c
+  loader/window/display.c
+  loader/window/input.c
+  ${GEN_DIR}/xdg-shell-client-protocol.h
+  ${GEN_DIR}/xdg-shell-protocol.c)
+
+set_target_properties(penguinblox-loader PROPERTIES ENABLE_EXPORTS ON OUTPUT_NAME loader)
+target_include_directories(penguinblox-loader PRIVATE
+  ${CMAKE_SOURCE_DIR}/loader
+  ${CMAKE_SOURCE_DIR}/loader/jni
+  ${CMAKE_SOURCE_DIR}/loader/window
+  ${CMAKE_SOURCE_DIR}/shims/common
+  ${GEN_DIR}
+  ${JNI_INCLUDE_DIR}
+  ${JNI_INCLUDE_DIR}/linux
+  ${WAYLAND_INCLUDE_DIRS}
+  ${X11_INCLUDE_DIRS})
+target_link_libraries(penguinblox-loader PRIVATE
+  android dl pthread
+  ${WAYLAND_LIBRARIES} ${X11_LIBRARIES})
+target_link_directories(penguinblox-loader PRIVATE
+  ${WAYLAND_LIBRARY_DIRS} ${X11_LIBRARY_DIRS})
