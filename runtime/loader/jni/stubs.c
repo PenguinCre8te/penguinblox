@@ -207,6 +207,22 @@ void pbx_jni_register_impl(const PbxJniImpl *impl) {
     g_impls = realloc(g_impls, (size_t)(g_nimpls + 1) * sizeof *g_impls);
     g_impls[g_nimpls++] = impl;
     pthread_mutex_unlock(&g_impl_lock);
+
+    /* The engine can resolve (and cache) a Java method before its implementation
+     * is registered -- e.g. it looks up NativeGLJavaInterface.showKeyboard
+     * during bootstrap, while the IME shim registers it after the display is up.
+     * A cached PbxMethodId keeps the impl pointer it found the first time, so
+     * refresh any unbound entry that this registration now covers. */
+    pthread_mutex_lock(&g_lock);
+    for (PbxMethodId *m = g_methods; m; m = m->next) {
+        if (m->impl) continue;
+        if (impl->name && strcmp(impl->name, m->name) != 0) continue;
+        if (impl->sig && strcmp(impl->sig, m->sig) != 0) continue;
+        if (impl->cls && strcmp(impl->cls, m->cls) != 0) continue;
+        m->impl = impl;
+        m->logged = 0;
+    }
+    pthread_mutex_unlock(&g_lock);
 }
 
 void pbx_jni_register(const PbxJniImpl *impl) { pbx_jni_register_impl(impl); }

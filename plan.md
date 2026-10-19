@@ -388,13 +388,29 @@ use `PT_DYNAMIC`, not sections.
  6. **Scroll**: a wheel notch is the *inverse* of an Android touch drag and far
     larger than a finger flick, so `do_wheel()` sends `delta × sign × scale`
     (`PBX_WHEEL_SIGN=-1`, `PBX_WHEEL_SCALE=1/3`).
- 7. ✅ *Accept (partial):* the desktop layout renders, the pointer is aligned,
+ 7. **TextBox text is an IME, not key events.** The engine forwards no
+    `nativePassKeyEvent` for a focused TextBox: it calls Java's
+    `NativeGLJavaInterface.showKeyboard(id, multiline, utf8Text,
+    NativeTextBoxInfo)` and expects the Java `RbxKeyboard` (an `EditText`
+    overlay) to push edits back via
+    `NativeGLInterface.syncTextboxTextAndCursorPosition2(text, cursor)` /
+    `nativePassText(id, text, commit, cursor)`. With no Java the login form
+    accepted nothing. The loader now plays the IME (`jni/textinput.c`): focus
+    state, a US-layout editor over host keys (shift/caps/backspace/enter),
+    UTF-8 buffer, and the two engine calls. `nativePassText`'s commit path is
+    the only one that makes the engine paint the value (and it also ends the
+    IME session), so it is debounced to a typing pause instead of running per
+    keystroke — committing per letter was what blurred the field after every
+    character. Also fixed here: `pbx_jni_register()` now refreshes method ids
+    the engine had already resolved, so a shim registered after bootstrap
+    (this one, WebView's) actually binds.
+ 8. ✅ *Accept (partial):* the desktop layout renders, the pointer is aligned,
     the OS cursor is gone (engine cursor visible), scrolling is reversed and
     damped, and `./pbx join` runs a live game with the desktop profile. Still
     open: the app-shell **Join** button (it launches the game activity through
     Java — the fake JVM has no activity stack; `./pbx join` supplies the same
-    `StartGameParams` directly), and a logged-in shell whose stored state hangs
-    at startup (bisecting `LocalStorage/appStorage.json`).
+    `StartGameParams` directly), and TextBox focus stability (the commit path
+    ends the IME session, so the field can lose focus once typing pauses).
 
 ## 7. Risks & mitigations
 

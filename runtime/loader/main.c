@@ -207,6 +207,7 @@ int main(int argc, char **argv) {
 
     /* --- input (P4): bind the engine's JNI input entry points to window events --- */
     pbx_input_attach(handle);
+    pbx_textinput_attach(handle);
     pbx_input_set_viewport(display->width, display->height);
 
     /* --- main loop --- */

@@ -96,6 +96,16 @@ static struct {
         float px, py;   /* previous injected position, for dx/dy */
     } taps[4];
     int ntaps;
+    /* Synthetic key presses for self tests, so a text field can be exercised
+     * without a real keyboard: "h,e,l,l,o@14;28@16" presses the listed
+     * scancodes (down+up each) 14 s after start and Enter at 16 s. */
+    struct {
+        int codes[24];
+        int n;
+        double at;
+        int fired;
+    } keyseq[4];
+    int nkeyseq;
     struct timespec t0;
     unsigned long *swap;   /* eglwrap's swap counter, for timing diagnostics */
 } g = { .wheel_sign = -1.0f, .wheel_scale = 1.0f / 3.0f };
@@ -189,6 +199,13 @@ static void do_wheel(float x, float y, float d) {
 
 static void do_key(int down, int key, int meta, int repeat) {
     if (!g.keys_on || !g.pass_key) return;
+    /* While a TextBox has focus the engine takes characters from the IME
+     * (nativePassText), not from key events; route them there first. */
+    if (pbx_textinput_active() && pbx_textinput_key(down, key)) {
+        if (g.trace)
+            fprintf(stderr, "[input] key down=%d scancode=%d -> text field\n", down, key);
+        return;
+    }
     /* `key` is the Linux scancode; the engine's table wants exactly that (see
      * the comment above) — forwarding it unchanged is the whole translation. */
     if (g.trace) {
@@ -379,6 +396,34 @@ void pbx_input_attach(void *handle) {
         if (g.ntaps) clock_gettime(CLOCK_MONOTONIC, &g.t0);
     }
 
+    /* PBX_TEST_KEY="35,38,26,26,32@14;28@16" — synthetic typing (scancodes,
+     * down+up each) timed off the same origin as PBX_AUTO_TAP. Self test. */
+    {
+        const char *ks = getenv("PBX_TEST_KEY");
+        if (ks && *ks) {
+            char buf[512];
+            snprintf(buf, sizeof buf, "%s", ks);
+            for (char *tok = strtok(buf, ";"); tok && g.nkeyseq < 4; tok = strtok(NULL, ";")) {
+                char *at = strchr(tok, '@');
+                double when = 12.0;
+                if (at) {
+                    *at = '\0';
+                    when = atof(at + 1);
+                    if (when < 0) when = 0;
+                }
+                int n = 0;
+                for (char *c = strtok(tok, ","); c && n < 24; c = strtok(NULL, ","))
+                    g.keyseq[g.nkeyseq].codes[n++] = atoi(c);
+                if (!n) continue;
+                g.keyseq[g.nkeyseq].n = n;
+                g.keyseq[g.nkeyseq].at = when;
+                g.keyseq[g.nkeyseq].fired = 0;
+                g.nkeyseq++;
+            }
+            if (g.nkeyseq && !g.ntaps) clock_gettime(CLOCK_MONOTONIC, &g.t0);
+        }
+    }
+
     JNIEnv *env = pbx_jni_env();
     g.input_cls = (*env)->FindClass(env, "com/roblox/engine/jni/NativeInputInterface");
     g.gl_cls = (*env)->FindClass(env, "com/roblox/engine/jni/NativeGLInterface");
@@ -471,12 +516,27 @@ void pbx_input_probe_gate(void) {
 }
 void pbx_input_auto_tap_tick(int frame) {
     (void)frame;
-    if (!g.ntaps || !g.active) return;
+    pbx_textinput_tick();   /* deferred initial textbox sync, if any */
+    if (!g.ntaps && !g.nkeyseq) return;
+    if (!g.active) return;
 
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     double t = (double)(now.tv_sec - g.t0.tv_sec) +
                (double)(now.tv_nsec - g.t0.tv_nsec) / 1e9;
+
+    /* PBX_TEST_KEY: type the listed scancodes at the given time. */
+    for (int i = 0; i < g.nkeyseq; i++) {
+        if (g.keyseq[i].fired || t < g.keyseq[i].at) continue;
+        g.keyseq[i].fired = 1;
+        fprintf(stderr, "[input] test-key[%d] at t=%.1fs:", i, t);
+        for (int k = 0; k < g.keyseq[i].n; k++) {
+            fprintf(stderr, " %d", g.keyseq[i].codes[k]);
+            do_key(1, g.keyseq[i].codes[k], 0, 0);
+            do_key(0, g.keyseq[i].codes[k], 0, 0);
+        }
+        fprintf(stderr, "\n");
+    }
 
     for (int i = 0; i < g.ntaps; i++) {
         float x = g.taps[i].x, y = g.taps[i].y;

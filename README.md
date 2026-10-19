@@ -214,6 +214,22 @@ key prints what the engine will actually see:
 [input] key down=1 scancode=44 meta=0 repeat=0  engine: key=29 char='z'
 ```
 
+**Text boxes (the IME).** The Android engine does not read TextBox characters
+from key events. Focusing a box calls Java's
+`NativeGLJavaInterface.showKeyboard(id, multiline, utf8Text, NativeTextBoxInfo)`
+and the Java client (`com.roblox.client.RbxKeyboard`, an `EditText`) hosts the
+soft keyboard, pushing edits back with
+`NativeGLInterface.syncTextboxTextAndCursorPosition2(text, cursor)` and
+`nativePassText(id, text, commit, cursor)` (plus
+`nativeReturnPressedFromOnScreenKeyboard(id)` for Enter). The loader implements
+the Java half of that contract (`runtime/loader/jni/textinput.c`): it keeps the
+focused box's text, runs host keys through a small US-layout editor (shift,
+caps, backspace, enter, UTF-8 aware) and syncs the result into the engine.
+`nativePassText`'s commit path is what makes the engine paint the value, and it
+also ends the IME session — so the loader commits once typing pauses (1.5 s)
+rather than per keystroke, which otherwise blurs the field after every letter.
+`PBX_TRACE_TEXT=1` logs focus, buffer, pushes and commits.
+
 ## Window & scaling
 
 The loader's window is a normal decorated desktop toplevel, not a bare surface.
@@ -516,6 +532,7 @@ Input:
 | `PBX_HIDE_OS_CURSOR` | from profile (hidden on desktop, visible on mobile) | `1`/`0` force the compositor pointer |
 | `PBX_WHEEL_SIGN` | `-1` | wheel direction (desktop reverses Android's touch-drag scroll) |
 | `PBX_WHEEL_SCALE` | `1/3` | wheel travel multiplier |
+| `PBX_TEST_KEY` | unset | synthetic typing for self tests: `"35,18,38,38,24@16"` presses the listed scancodes at 16 s |
 | `PBX_AUTO_TAP` | unset | `"x,y@t[;x,y@t…]"` — synthetic taps in **window pixels** at `t` seconds (max 4) |
 | `PBX_TEST_SCALE` | unset | lock the buffer scale (test the HiDPI path on a scale-1 desktop) |
 | `PBX_TEST_RESIZE` | unset | `"<sec>:fullscreen"` \| `"<sec>:<W>x<H>"` — force a resize without a mouse |
@@ -526,6 +543,7 @@ Diagnostics and test harnesses:
 | Variable | Meaning |
 |---|---|
 | `PBX_TRACE_INPUT` | log input translation + engine input-context gate |
+| `PBX_TRACE_TEXT` | log TextBox focus, text buffer, commits (`showKeyboard`/`hideKeyboard`) |
 | `PBX_TRACE_EGL` | log every EGL call (switch creation, buffer sizes, …) |
 | `PBX_TRACE_GL` | log GL entry points resolved through `eglGetProcAddress` |
 | `PBX_TRACE_DNS` / `PBX_TRACE_THREADS` / `PBX_TRACE_LOOPER` / `PBX_TRACE_JNI` | resolver, pthread, `ALooper` and JNI call tracing |

@@ -151,6 +151,15 @@ void pbx_webview_open(const char *url);
 int pbx_desktop_profile(void);
 float pbx_default_dpi_scale(void);
 
+/* TextBox input (textinput.c): on Android the engine's TextBoxes are driven by
+ * the Java IME, not by key events — showKeyboard()/nativePassText. The loader
+ * plays the IME; input.c routes keys through pbx_textinput_key() while a box
+ * has focus. */
+void pbx_textinput_attach(void *handle);
+int pbx_textinput_active(void);
+int pbx_textinput_key(int down, int scancode);
+void pbx_textinput_tick(void);
+
 /* generic unimplemented vtable slot */
 int64_t pbx_jni_unimpl(void);
 
