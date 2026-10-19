@@ -565,6 +565,12 @@ int pbx_bootstrap(void *handle, int level, const char *version) {
         }
     }
 
+    /* Stand up the Java half of the engine's WebView message-bus protocol
+     * before the Lua app starts: the app asks whether a webview platform is
+     * available while it boots, and in-app browser pages (server list, ...)
+     * are routed through this protocol. See jni/webview.c. */
+    pbx_webview_init(handle);
+
     /* `wh.e.F(surface)` returning into `ActivityNativeMain.loadDataModel()`,
      * which then calls `nativeAppBridgeStartLuaAppDM()` to create the
      * DataModel/AppShell the renderer paints. */

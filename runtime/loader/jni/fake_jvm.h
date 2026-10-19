@@ -136,6 +136,15 @@ void pbx_app_params_register(void);
 void pbx_flags_mark_loaded(void *handle);
 void pbx_debug_poke(void *handle);
 
+/* Java-side platform for the engine's WebView message-bus protocol
+ * (webview.c) - server list, purchases and other in-app browser pages. */
+void pbx_webview_init(void *handle);
+
+/* The "open it in the host browser" half of the WebView platform, shared with
+ * the openNativeOverlay handler. PBX_WEBVIEW=external|log|off selects it. */
+int pbx_webview_external(void);
+void pbx_webview_open(const char *url);
+
 /* generic unimplemented vtable slot */
 int64_t pbx_jni_unimpl(void);
 

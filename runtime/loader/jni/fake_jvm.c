@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define MAXARGS 32
 
@@ -98,12 +99,14 @@ typedef union {
 } RVal;
 
 static void trace_call(jobject self, PbxMethodId *m);
+static void trace_urls(PbxMethodId *m, const jvalue *a);
 
 static void dispatch(JNIEnv *env, jobject self, PbxMethodId *m, const jvalue *a,
                      RVal *r) {
     memset(r, 0, sizeof *r);
     if (!m) return;
     trace_call(self, m);
+    trace_urls(m, a);
     if (m->impl && m->impl->fn) {
         switch (m->impl->ret) {
         case PBXRET_VOID:  ((PbxHVoid)m->impl->fn)(env, self, a); break;
@@ -134,6 +137,27 @@ static void trace_call(jobject self, PbxMethodId *m) {
     if (!m || !getenv("PBX_TRACE_JNI")) return;
     jlog("call %s.%s %s  self=%s", m->cls, m->name, m->sig,
          self && pbx_obj_as(self) ? pbx_obj_as(self)->cls : "(null)");
+}
+
+/* PBX_TRACE_URLS: log any call whose string argument looks like a URL.
+ *
+ * The Java/WebView layer is the platform seam for every in-app browser page
+ * (server lists, purchases, settings). This runtime has no Java, so the URL the
+ * app hands over would otherwise vanish silently. Tracing it here shows exactly
+ * which method carries it, which is what the shim needs to intercept. */
+static int looks_like_url(const char *s) {
+    return s && (*s) && (strstr(s, "://") || strstr(s, "roblox.com"));
+}
+
+static void trace_urls(PbxMethodId *m, const jvalue *a) {
+    if (!m || !a || !getenv("PBX_TRACE_URLS")) return;
+    for (int i = 0; i < m->n_args && i < 16; i++) {
+        if (m->arg_types[i] != 'L') continue;
+        PbxObject *o = pbx_obj_as(a[i].l);
+        if (!o || o->kind != PBXOBJ_STRING || !o->utf8) continue;
+        if (looks_like_url(o->utf8))
+            jlog("URL %s.%s arg%d = %s", m->cls, m->name, i, o->utf8);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -811,6 +835,50 @@ static jobject impl_Class_getName(JNIEnv *e, jobject self, const jvalue *a) {
     return (jobject)pbx_obj_new_string(buf);
 }
 
+/* NativeGLJavaInterface.onAppBridgeNotification / onDataModelNotificationCallback
+ * (kind, payload)
+ *
+ * The app shell uses these two channels to ask the platform to do things -
+ * including opening an in-app browser page. There is no platform, so the
+ * request is otherwise silent; logging both halves is what makes it visible. */
+static void dump_notification(const char *what, const jvalue *a) {
+    char *kind = pbx_jstring_dup((jstring)a[0].l);
+    char *body = pbx_jstring_dup((jstring)a[1].l);
+    fprintf(stderr, "[app] %s kind=%s payload=%.600s\n", what, kind ? kind : "",
+            body ? body : "");
+    free((void *)kind);
+    free((void *)body);
+}
+
+static void impl_onAppBridgeNotification(JNIEnv *e, jobject self, const jvalue *a) {
+    (void)e;
+    (void)self;
+    dump_notification("onAppBridgeNotification", a);
+}
+
+static void impl_onDataModelNotification(JNIEnv *e, jobject self, const jvalue *a) {
+    (void)e;
+    (void)self;
+    dump_notification("onDataModelNotificationCallback", a);
+}
+
+/* NativeGLJavaInterface.openNativeOverlay(url, params)
+ *
+ * The Java shell opens its in-app browser here. With no JVM we surface the URL:
+ * always logged, and handed to the host browser under the same PBX_WEBVIEW
+ * policy the message-bus path uses (jni/webview.c). */
+static void impl_openNativeOverlay(JNIEnv *e, jobject self, const jvalue *a) {
+    (void)e;
+    (void)self;
+    char *url = pbx_jstring_dup((jstring)a[0].l);
+    char *params = pbx_jstring_dup((jstring)a[1].l);
+    jlog("openNativeOverlay url=%s params=%.160s", url ? url : "",
+         params ? params : "");
+    if (pbx_webview_external()) pbx_webview_open(url);
+    free(url);
+    free(params);
+}
+
 static void register_common_impls(void) {
     static const PbxJniImpl impls[] = {
         {"java/lang/System", "getProperty",
@@ -820,6 +888,15 @@ static void register_common_impls(void) {
          PBXRET_OBJ, (void *)impl_System_getProperty},
         {"java/lang/Class", "getName", "()Ljava/lang/String;", PBXRET_OBJ,
          (void *)impl_Class_getName},
+        {"com/roblox/engine/jni/NativeGLJavaInterface", "openNativeOverlay",
+         "(Ljava/lang/String;Ljava/lang/String;)V", PBXRET_VOID,
+         (void *)impl_openNativeOverlay},
+        {"com/roblox/engine/jni/NativeGLJavaInterface", "onAppBridgeNotification",
+         "(Ljava/lang/String;Ljava/lang/String;)V", PBXRET_VOID,
+         (void *)impl_onAppBridgeNotification},
+        {"com/roblox/engine/jni/NativeGLJavaInterface", "onDataModelNotificationCallback",
+         "(Ljava/lang/String;Ljava/lang/String;)V", PBXRET_VOID,
+         (void *)impl_onDataModelNotification},
     };
     for (size_t i = 0; i < sizeof impls / sizeof impls[0]; i++)
         pbx_jni_register(&impls[i]);

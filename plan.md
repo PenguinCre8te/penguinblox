@@ -318,18 +318,36 @@ use `PT_DYNAMIC`, not sections.
    correctly, mouse/touch land where aimed, and the HiDPI path was validated
    with `PBX_TEST_SCALE=1.5` (identical layout, 1.5× render resolution).
 
-**P9 — WebView (internal or external browser)**
-1. Roblox's UI hands many flows to the Java/WebView layer — sign-in, **server
-   list / game-detail pages**, purchases, settings — which this runtime has no
-   equivalent for (`onDataModelNotificationCallback` and the `LoginNative` route
-   are the visible symptoms).
-2. External-browser path (smallest first step): intercept the URL the engine
-   hands the Java layer and open it in the host browser (`xdg-open`), then
-   return through the same cookie jar / deeplink the app expects.
-3. Internal path: embed a real web engine (WebKitGTK or CEF) in a Wayland
-   subsurface/X11 child, bridge JS↔native so the page can call the `Java_*`
-   natives the client expects, and share cookies both ways with the engine's
-   `CookieJar`.
+**P9 — WebView (page URLs open in the host browser) — done**
+1. Roblox's UI hands many flows to the platform webview — the **server list**,
+   `GenericWebPage`, purchases, some settings. It is not a native Java call the
+   engine makes and not HTTP from Lua either: it is a **message-bus protocol**.
+   The engine's `WebViewService` publishes `openWindow`/`mutateWindow`/
+   `closeWindow` on `MessageBus`, and the app's Java `WebViewProtocol` hosts an
+   `android.webkit.WebView` on the other end. Measured on a tap: **no** new JNI
+   call, **no** HTTP, no `openNativeOverlay` — only bus traffic. With nothing on
+   the other half of the bus the whole app is covered by the engine's empty
+   webview overlay, i.e. a blank white screen.
+2. The engine exports the `Java_com_roblox_protocols_webview_WebViewProtocol_*`
+   natives, so the loader plays Java directly
+   (`runtime/loader/jni/webview.c`): call them for the protocol's keys,
+   `doSubscribeRaw` the three window channels, answer the `isAvailable` request,
+   call `initializeAndroidWebViewProtocol()`, and hand each URL in the payload
+   to `xdg-open`. When the page has been handed off it publishes
+   `handleWindowClose`, which is what the Java `WebViewProtocol.v()` does, so the
+   engine drops its overlay and the shell navigates back.
+3. Root cause of "we captured nothing": the bus is keyed by
+   `MessageBus.getMessageId(protocol, method)`, **not** by the method name. The
+   first version subscribed under `"openWindow"`, so the engine's messages landed
+   on a key nobody listened to and vanished without a trace.
+4. ✅ *Accept:* met — tapping a game's **Servers / View ›** row (or letting the
+   shell restore that route) delivers
+   `{"url":"https://www.roblox.com/games/servers-section/<placeId>","title":"Servers"}`
+   to the loader, the host browser opens the server list, and the app window
+   returns to the game page instead of the blank overlay.
+5. Not done: the internal path (a real WebKitGTK/CEF engine in a Wayland
+   subsurface, JS↔native bridge, cookies shared both ways). The external path is
+   the smallest first step the plan called for.
 
 ## 7. Risks & mitigations
 

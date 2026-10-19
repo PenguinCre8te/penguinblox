@@ -34,7 +34,7 @@ copy with neutralised version references is what actually gets loaded.
 | P6 | Lua app bring-up: login + **home page** | done — see *Logging in* |
 | P7 | **Join a game** from the loader (`./pbx join`) | done — see *Joining a game* |
 | P8 | Real desktop window: titlebar, resize, HiDPI scaling | done — see *Window & scaling* |
-| P9 | WebView (internal or external browser) | next |
+| P9 | WebView: page URLs intercepted and opened in the host browser | done — see *Web pages* |
 
 `./pbx run` boots the engine through the full bring-up sequence: the window
 appears, the app shell starts, the DataModel loads
@@ -99,6 +99,7 @@ the APKMirror release page for a fresh key, then from `$PBX_APK_URL`.
    jni/bootstrap.c  ordered native-call sequence          shims/liblog|OpenSLES|
    jni/app_bridge.c app-shell Java objects/fields         shims/libmediandk|OpenMAXAL
    jni/join.c       StartGameParams + join trigger
+   jni/webview.c    Java side of the WebView message bus
    jni/input.c      window events -> engine input natives
    window/wayland.c xdg-shell + xdg-decoration + wl_seat + wl_egl_window
                     + fractional-scale/viewporter   compat_gen (symlinks)
@@ -360,6 +361,49 @@ requires the session cookie (*Logging in*) and the client-settings document
 (*Client settings*) above; with both present the join reports **no** disconnect
 reason.
 
+## Web pages (WebView)
+
+The client does not draw its web pages (server list, purchases, some settings)
+itself. It is a **message-bus protocol**: the engine's `WebViewService`
+publishes `openWindow` / `mutateWindow` / `closeWindow` messages, and the Java
+platform is expected to host an `android.webkit.WebView`, feed it the URL and
+answer "is a webview available?". Without that platform the page is a blank
+white overlay over the whole app.
+
+PenguinBlox plays the Java side (`runtime/loader/jni/webview.c`): the engine
+exports the `Java_com_roblox_protocols_webview_WebViewProtocol_*` natives, so
+the loader calls them to learn the protocol's keys, subscribes with
+`MessageBus.doSubscribeRaw`, and gives each page URL to the host browser with
+`xdg-open`. When the page has been handed off, it publishes
+`handleWindowClose` so the engine takes the (empty) overlay down and the shell
+navigates back to where the link was.
+
+The one subtlety worth remembering: **the bus is keyed by
+`MessageBus.getMessageId(protocol, method)`, not by the method name.**
+Subscribing under `"openWindow"` registers a key the engine never publishes to
+and every message is dropped silently — the fix is one call, and the log line
+to check is `subscribed openWindow -> messageId=WebView.openWindow`.
+
+A run that opens the server list looks like this on stderr:
+
+```
+[webview] protocol=WebView urlKey=url availableKey=available
+[webview] subscribed openWindow -> messageId=WebView.openWindow (conn=…)
+[webview] bus callback: {"url":"https://www.roblox.com/games/servers-section/13058","title":"Servers"}
+[webview] handing https://www.roblox.com/games/servers-section/13058 to the desktop browser (xdg-open)
+[webview] reporting window closed (messageId=WebView.handleWindowClose)
+```
+
+| Variable | Meaning |
+|---|---|
+| `PBX_WEBVIEW` | `external` (default, `xdg-open`) \| `log` (record the URL only) \| `off` (no platform at all) |
+| `PBX_WEBVIEW_SELFTEST` | publish a synthetic `openWindow` at boot to prove the subscription key round-trips |
+| `PBX_WEBVIEW_KEEP` | do **not** report the window closed — leaves the engine's blank overlay up (debugging) |
+
+Embedding a real engine (WebKitGTK/CEF) as a Wayland subsurface is the internal
+path and is not implemented; the external-browser path is what the plan asked
+for first.
+
 ## Configuration
 
 `config/config.toml` controls the pipeline:
@@ -427,6 +471,7 @@ Diagnostics and test harnesses:
 | `PBX_TRACE_EGL` | log every EGL call (switch creation, buffer sizes, …) |
 | `PBX_TRACE_GL` | log GL entry points resolved through `eglGetProcAddress` |
 | `PBX_TRACE_DNS` / `PBX_TRACE_THREADS` / `PBX_TRACE_LOOPER` / `PBX_TRACE_JNI` | resolver, pthread, `ALooper` and JNI call tracing |
+| `PBX_TRACE_URLS` | log any Java call whose string argument looks like a URL (finds the platform seam for in-app browser pages) |
 | `PBX_DEBUG_JNI` / `PBX_DEBUG_MMAP` / `PBX_DEBUG_SYSCONF` / `PBX_DEBUG_TLS` | fake-JVM dispatch, allocator `mmap`s, `sysconf` calls, pthread TLS |
 | `PBX_DUMP_FRAME` | basename for in-process frame capture (`<name>.<swap>.ppm`) |
 | `PBX_DUMP_AT` | which swaps to dump: `"120,500"` or a range `"400-700"` (default `"120,500,1000"`) |
@@ -440,6 +485,7 @@ Diagnostics and test harnesses:
 | `PBX_CLIENT_FLAGS` | inline overrides JSON (`applicationSettings` delta) handed to `nativeInitClientSettings` |
 | `PBX_JOIN_PLACE` / `PBX_JOIN_UNIVERSE` / `PBX_JOIN_USER` / `PBX_JOIN_AT` | join target; normally set by `./pbx join` (see "Joining a game") |
 | `PBX_POKE` | `"<offset>:<value>,…"` (hex) — write 16-bit words into the engine's image at boot; used to raise a DFLog category's level |
+| `PBX_WEBVIEW` / `PBX_WEBVIEW_SELFTEST` / `PBX_WEBVIEW_KEEP` | WebView platform: `external` (default) \| `log` \| `off`; round-trip self-test; keep the engine's overlay up (see "Web pages") |
 
 `PBX_DUMP_FRAME` is the main verification tool: each dumped frame logs
 `dumped swap <n> WxH at x,y -> path (nz=<non-zero bytes> hash=<fnv32>)`, so a
@@ -504,6 +550,12 @@ The offsets are per engine build; re-run the tool after changing
   session is supplied out of band with `PBX_COOKIE_FILE`/`.ROBLOSECURITY` (see
   *Logging in*). The app shell's own login page is the Java/WebView
   `LoginNative`, which this runtime has no equivalent for.
+* **Web pages open in the host browser, not in the app window.** The client's
+  web views (server list, `GenericWebPage`, purchases, some settings) are a
+  message-bus protocol the loader satisfies by handing the URL to `xdg-open`
+  (see *Web pages*); the app window shows the engine's empty overlay only until
+  the page is reported closed. There is no embedded browser and no JS↔native
+  bridge, so pages cannot call back into the client.
 * **Audio is stubbed** (OpenSLES/OpenMAXAL return valid, silent objects); FMOD
   reports `FMOD_RESULT:28/51/67` throughout and mediaNDK video is stubbed.
 * **A few assets are unresolved in the log** but do not affect bring-up:
