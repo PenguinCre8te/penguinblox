@@ -377,9 +377,14 @@ use `PT_DYNAMIC`, not sections.
     engine cursor, so the OS one stays).
  5. **Keyboard**: the translation existed but was gated off by default
     (`PBX_INPUT_KEYS` unset ⇒ every key dropped in `do_key()`). The desktop
-    profile enables it; evdev scancodes map to `android.view.KeyEvent` codes
-    (letters, digits, space, enter, esc, tab, backspace, delete,
-    shift/ctrl/alt, arrows).
+    profile enables it. The engine's `nativePassKeyEvent` wants the **evdev
+    scancode** — its own 128-entry table (0xd2cb28, → an internal key enum, then
+    0xd2d24c → character) is indexed by scancode (`T[44] → 'z'`, `T[57] → ' '`,
+    `T[1] → ESC`) — so the scancode is forwarded unchanged. The first version
+    translated to `android.view.KeyEvent` codes, which put every key on an
+    unrelated one: evdev 44 (z) *is* the Android code 54, and the table reads 54
+    back as `KEY_RIGHTSHIFT` — reported as "z is shift". `PBX_TRACE_INPUT=1` now
+    resolves the engine's tables for every key it forwards.
  6. **Scroll**: a wheel notch is the *inverse* of an Android touch drag and far
     larger than a finger flick, so `do_wheel()` sends `delta × sign × scale`
     (`PBX_WHEEL_SIGN=-1`, `PBX_WHEEL_SCALE=1/3`).

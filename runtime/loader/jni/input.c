@@ -100,32 +100,30 @@ static struct {
     unsigned long *swap;   /* eglwrap's swap counter, for timing diagnostics */
 } g = { .wheel_sign = -1.0f, .wheel_scale = 1.0f / 3.0f };
 
-/* ---- evdev -> android.view.KeyEvent keycodes ------------------------------ */
-
-static int evdev_to_android(unsigned k) {
-    if (k >= 2 && k <= 10) return (int)k + 6;      /* KEY_1..KEY_9 -> 8..16 */
-    if (k == 11) return 7;                          /* KEY_0 -> KEYCODE_0 */
-    if (k >= 16 && k <= 25) return (int)k + 29;     /* Q..P -> 45..54 */
-    if (k >= 30 && k <= 38) return (int)k - 1;      /* A..L -> 29..40 */
-    if (k >= 44 && k <= 50) return 98 - (int)k;     /* Z..M -> 54..48 */
-    switch (k) {
-    case 1: return 111;    /* ESC */
-    case 14: return 67;    /* BACKSPACE -> KEYCODE_DEL */
-    case 15: return 61;    /* TAB */
-    case 28: return 66;    /* ENTER */
-    case 57: return 62;    /* SPACE */
-    case 42: case 54: return 59; /* SHIFT */
-    case 29: case 97: return 113; /* CTRL */
-    case 56: case 100: return 57; /* ALT */
-    case 103: return 19;   /* UP */
-    case 108: return 20;   /* DOWN */
-    case 105: return 21;   /* LEFT */
-    case 106: return 22;   /* RIGHT */
-    case 111: return 112;  /* DELETE */
-    case 125: return 82;   /* LEFT META -> MENU */
-    default: return 0;
-    }
-}
+/* ---- keyboard: the engine wants the *scancode*, not the Android keycode ---- *
+ *
+ * `nativePassKeyEvent` is entered as
+ *     (JNIEnv*, jclass, jint down, jint keycode, jint meta, jint repeat)
+ * and does
+ *     key  = f(keycode);    // 0x59dddec: if (keycode > 0x7f) 0 else T1[keycode]
+ *     ch   = f2(key);       // 0x59dde0c: if (key > 0x1ff) 0 else T2[key]
+ *     g(ctx, (down & 0xff) != 0, key, ch, (repeat & 0xff) != 0);
+ * with T1 at 0xd2cb28 (128 entries) and T2 at 0xd2d24c (512 entries).
+ *
+ * T1 is indexed by the **Linux evdev scancode** — the value Android reports as
+ * `KeyEvent.getScanCode()` — and maps it to the engine's internal key enum;
+ * T2 maps that enum to a character. Proof from the tables themselves:
+ *   T1[44] = 29 and T2[29] = 'z'      (evdev 44 = KEY_Z)
+ *   T1[57] = 44 and T2[44] = ' '      (evdev 57 = KEY_SPACE; Android 57 = ALT)
+ *   T1[1]  = 41 and T2[41] = 0x1b     (evdev 1  = KEY_ESC)
+ * So the loader must forward the scancode unchanged. Translating to Android
+ * `getKeyCode()` values instead lands every key on an unrelated one: evdev 44
+ * (z) becomes 54, and 54 is evdev KEY_RIGHTSHIFT — "z is shift".
+ *
+ * Anything above 0x7f is dropped by the engine (T1's bounds check), which is
+ * the whole standard keyboard: F1-F12 are 59-68/87-88, Home/End/PgUp/PgDn/
+ * Insert/Delete 102-111, arrows 103-108, numpad 71-83/96-98, Meta 125/126.
+ */
 
 /* ---- event sink ----------------------------------------------------------- */
 
@@ -191,10 +189,29 @@ static void do_wheel(float x, float y, float d) {
 
 static void do_key(int down, int key, int meta, int repeat) {
     if (!g.keys_on || !g.pass_key) return;
-    int ak = evdev_to_android((unsigned)key);
-    if (!ak) return;
-    if (g.trace) fprintf(stderr, "[input] key down=%d evdev=%d android=%d repeat=%d\n", down, key, ak, repeat);
-    g.pass_key(pbx_jni_env(), g.gl_cls, down, ak, meta, repeat);
+    /* `key` is the Linux scancode; the engine's table wants exactly that (see
+     * the comment above) — forwarding it unchanged is the whole translation. */
+    if (g.trace) {
+        fprintf(stderr, "[input] key down=%d scancode=%d meta=%d repeat=%d", down, key, meta, repeat);
+        /* Resolve the engine's own lookup so "key X does Y" is self-diagnosing:
+         * T1[scancode] -> engine key enum, T2[that] -> character. */
+        Dl_info di;
+        if (dladdr((void *)g.pass_key, &di) && di.dli_fbase) {
+            const unsigned char *b = di.dli_fbase;
+            if (key < 0 || key > 0x7f) {
+                fprintf(stderr, "  engine: dropped (scancode > 0x7f)");
+            } else {
+                unsigned ek, ch;
+                memcpy(&ek, b + 0xd2cb28 + 4u * (unsigned)key, 4);
+                memcpy(&ch, b + 0xd2d24c + 4u * (ek & 0x1ff), 4);
+                fprintf(stderr, "  engine: key=%u%s", ek,
+                        (ch >= 32 && ch < 127) ? "" : " (non-printing)");
+                if (ch >= 32 && ch < 127) fprintf(stderr, " char='%c'", (int)ch);
+            }
+        }
+        fprintf(stderr, "\n");
+    }
+    g.pass_key(pbx_jni_env(), g.gl_cls, down, key, meta, repeat);
 }
 
 static void engine_sink(const PbxInputEvent *ev, void *user) {

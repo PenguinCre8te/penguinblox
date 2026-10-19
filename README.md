@@ -200,10 +200,19 @@ display density. Both facts are reproduced by the loader:
 `PBX_INPUT_MODE` selects what a pointer does: `mouse` on the desktop profile
 (its default), `touch` on the mobile profile, or `both`. Keyboard events are
 delivered on the desktop profile (`mobile` leaves them off; `PBX_INPUT_KEYS=1`
-or `=0` forces it either way) and are mapped from evdev scancodes to
-`android.view.KeyEvent` keycodes — letters, digits, space, enter, esc, tab,
-backspace, delete, shift/ctrl/alt and the arrows. `PBX_TRACE_INPUT=1` logs every
-translated event along with the engine's input-context state.
+or `=0` forces it either way). Wayland/X11 hand the loader a **Linux evdev
+scancode** and that is what the engine wants, so it is forwarded unchanged:
+`nativePassKeyEvent` looks the key up in its own 128-entry table which is indexed
+by scancode (`T[44] → 'z'`, `T[57] → ' '`, `T[1] → ESC`) and maps it to an
+internal key plus a character. Translating to `android.view.KeyEvent` codes
+instead lands every key on an unrelated one (evdev 44 *is* the Android code 54,
+which the engine reads back as `KEY_RIGHTSHIFT`). `PBX_TRACE_INPUT=1` logs every
+translated event, and for keys it resolves the engine's own table, so a mistyped
+key prints what the engine will actually see:
+
+```
+[input] key down=1 scancode=44 meta=0 repeat=0  engine: key=29 char='z'
+```
 
 ## Window & scaling
 
