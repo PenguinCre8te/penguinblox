@@ -241,10 +241,29 @@ static jobject impl_publicIPv4(JNIEnv *e, jobject self, const jvalue *a) {
 
 /* ------------------------------------------------------------------ */
 
+/* java.lang.String.getBytes(...) -> byte[]. The engine's TextBox path calls
+ * this (seen as an unimplemented call when the login field committed); without
+ * it the bytes are null and the text never reaches the Lua side. */
+static jobject impl_string_getBytes(JNIEnv *e, jobject self, const jvalue *a) {
+    (void)e; (void)a;
+    PbxObject *o = pbx_obj_as(self);
+    const char *str = (o && o->utf8) ? o->utf8 : "";
+    size_t n = strlen(str);
+    PbxObject *arr = pbx_obj_new_array('B', (jsize)n);
+    if (arr && arr->data && n) memcpy(arr->data, str, n);
+    return (jobject)arr;
+}
+
 #define P1(C, N, S, R, F) { C, N, S, R, (void *)(F) }
 #define ACT(N, S, R, F) P1(ACTIVITY, N, S, R, F)
 
 static const PbxJniImpl k_impls[] = {
+    /* java.lang.String helpers the engine calls directly */
+    P1("java/lang/String", "getBytes", "(Ljava/lang/String;)[B", PBXRET_OBJ,
+       impl_string_getBytes),
+    P1("java/lang/String", "getBytes", "()[B", PBXRET_OBJ,
+       impl_string_getBytes),
+
     /* app-bridge params (queried off the object we hand the engine) */
     ACT("baseURL", "()Ljava/lang/String;", PBXRET_OBJ, impl_baseURL),
     ACT("userAgent", "()Ljava/lang/String;", PBXRET_OBJ, impl_userAgent),

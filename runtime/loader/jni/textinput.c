@@ -52,6 +52,8 @@ static struct {
     fn_pass_text pass_text;
     fn_sync_text sync_text;
     fn_return_pressed return_pressed;
+    int ime_off;        /* PBX_TEXT_IME=0: leave text boxes to the engine */
+    double commit_delay;/* seconds of idle before the paint commit */
 } t;
 
 /* ---- scancode -> character (US layout) ---------------------------------- */
@@ -183,7 +185,7 @@ static void tb_push(void) {
     jstring s = (jstring)pbx_obj_new_string(t.text);
     if (t.sync_text)
         t.sync_text(t.env, t.gl_cls, s, (jint)t.cursor);
-    commit_at = mono_now() + 1.5;    /* paint once typing pauses */
+    commit_at = mono_now() + t.commit_delay;   /* paint once typing pauses */
     if (t.trace) {
         fprintf(stderr, "[text] id=%lld \"%s\" cursor=%zu\n",
                 (long long)t.id, t.text, t.cursor);
@@ -232,7 +234,9 @@ void pbx_textinput_hide(JNIEnv *env, jobject self, const jvalue *a) {
     t.id = 0;
 }
 
-int pbx_textinput_active(void) { return t.active && t.pass_text != NULL; }
+int pbx_textinput_active(void) {
+    return !t.ime_off && t.active && t.pass_text != NULL;
+}
 
 void pbx_textinput_tick(void) {
     if (pending_push) {
@@ -315,6 +319,15 @@ int pbx_textinput_key(int down, int scancode) {
 void pbx_textinput_attach(void *handle) {
     if (!handle) return;
     t.trace = getenv("PBX_TRACE_TEXT") != NULL;
+    {
+        const char *io = getenv("PBX_TEXT_IME");
+        if (io && *io) t.ime_off = atoi(io) == 0;
+    }
+    t.commit_delay = 1.5;
+    {
+        const char *cd = getenv("PBX_TEXT_COMMIT_MS");
+        if (cd && *cd) t.commit_delay = atof(cd) / 1000.0;
+    }
     t.env = pbx_jni_env();
     t.gl_cls = (*t.env)->FindClass(t.env, "com/roblox/engine/jni/NativeGLInterface");
 

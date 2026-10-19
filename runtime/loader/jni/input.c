@@ -403,7 +403,9 @@ void pbx_input_attach(void *handle) {
         if (ks && *ks) {
             char buf[512];
             snprintf(buf, sizeof buf, "%s", ks);
-            for (char *tok = strtok(buf, ";"); tok && g.nkeyseq < 4; tok = strtok(NULL, ";")) {
+            char *save = NULL;
+            for (char *tok = strtok_r(buf, ";", &save); tok && g.nkeyseq < 4;
+                 tok = strtok_r(NULL, ";", &save)) {
                 char *at = strchr(tok, '@');
                 double when = 12.0;
                 if (at) {
@@ -412,7 +414,9 @@ void pbx_input_attach(void *handle) {
                     if (when < 0) when = 0;
                 }
                 int n = 0;
-                for (char *c = strtok(tok, ","); c && n < 24; c = strtok(NULL, ","))
+                char *csave = NULL;
+                for (char *c = strtok_r(tok, ",", &csave); c && n < 24;
+                     c = strtok_r(NULL, ",", &csave))
                     g.keyseq[g.nkeyseq].codes[n++] = atoi(c);
                 if (!n) continue;
                 g.keyseq[g.nkeyseq].n = n;

@@ -228,7 +228,15 @@ caps, backspace, enter, UTF-8 aware) and syncs the result into the engine.
 `nativePassText`'s commit path is what makes the engine paint the value, and it
 also ends the IME session — so the loader commits once typing pauses (1.5 s)
 rather than per keystroke, which otherwise blurs the field after every letter.
-`PBX_TRACE_TEXT=1` logs focus, buffer, pushes and commits.
+`PBX_TRACE_TEXT=1` logs focus, buffer, pushes and commits;
+`PBX_TEXT_COMMIT_MS` sets the pause before the paint commit (default 1500);
+`PBX_TEXT_IME=0` disables the shim and leaves keys to the engine.
+
+That the engine paints nothing in the box while it is focused is *by design*:
+on Android (and in the desktop launcher) the platform draws the text in its own
+overlay over the field, and the engine only keeps the value. The loader has no
+such overlay yet, which is why typed text becomes visible at the commit (when
+the box is released) rather than per keystroke.
 
 ## Window & scaling
 

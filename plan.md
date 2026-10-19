@@ -401,7 +401,9 @@ use `PT_DYNAMIC`, not sections.
     the only one that makes the engine paint the value (and it also ends the
     IME session), so it is debounced to a typing pause instead of running per
     keystroke — committing per letter was what blurred the field after every
-    character. Also fixed here: `pbx_jni_register()` now refreshes method ids
+    character. Note the engine deliberately paints no glyphs in a focused box:
+    the platform overlay owns that (the official launchers do the same), so the
+    loader still needs a text overlay to show typing live. Also fixed here: `pbx_jni_register()` now refreshes method ids
     the engine had already resolved, so a shim registered after bootstrap
     (this one, WebView's) actually binds.
  8. ✅ *Accept (partial):* the desktop layout renders, the pointer is aligned,
