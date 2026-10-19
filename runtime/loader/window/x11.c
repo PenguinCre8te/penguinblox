@@ -1,6 +1,7 @@
 /* X11 backend (works under Xwayland; simplest EGLNativeWindowType = Window). */
 #include "window.h"
 #include "anw_contract.h"
+#include "fake_jvm.h"   /* pbx_default_dpi_scale() */
 
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
@@ -24,6 +25,7 @@ typedef struct {
     float px, py;
     int pressed;
     int trace;
+    Cursor blank_cursor;   /* hidden-pointer cursor, if PBX_HIDE_OS_CURSOR */
 } X11Priv;
 
 /* Linux/evdev button codes (kept local to avoid a kernel-header dependency).
@@ -101,7 +103,7 @@ static int x11_open(PbxWindowBackend *self, int w, int h, const char *title) {
         p->in_scale = (float)atof(isc);
     } else {
         const char *ds = getenv("PBX_DPI_SCALE");
-        float dpi = ds && *ds ? (float)atof(ds) : 2.0f;
+        float dpi = ds && *ds ? (float)atof(ds) : pbx_default_dpi_scale();
         p->in_scale = dpi > 0 ? 1.0f / dpi : 1.0f;
     }
     if (p->in_scale <= 0) p->in_scale = 1.0f;
@@ -118,6 +120,28 @@ static int x11_open(PbxWindowBackend *self, int w, int h, const char *title) {
                            CWEventMask, &attrs);
     p->wm_delete = XInternAtom(p->dpy, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(p->dpy, p->win, &p->wm_delete, 1);
+    /* The engine draws its own cursor, so hide X's (a 1x1 fully transparent
+     * pixmap cursor); PBX_HIDE_OS_CURSOR=0 keeps the default pointer. */
+    {
+        const char *hc = getenv("PBX_HIDE_OS_CURSOR");
+        /* Desktop profile: the engine draws its own cursor, so hide X's (a 1x1
+         * fully transparent pixmap cursor). Touch profile: no engine cursor, so
+         * keep the default pointer. PBX_HIDE_OS_CURSOR=1/0 forces either way. */
+        int hide = hc && *hc ? (atoi(hc) != 0) : pbx_desktop_profile();
+        if (hide) {
+            static const char blank[1] = { 0 };
+            Pixmap pm = XCreateBitmapFromData(p->dpy, p->win, blank, 1, 1);
+            if (pm != None) {
+                XColor none = { 0 };
+                Cursor c = XCreatePixmapCursor(p->dpy, pm, pm, &none, &none, 0, 0);
+                XFreePixmap(p->dpy, pm);
+                if (c != None) {
+                    XDefineCursor(p->dpy, p->win, c);
+                    p->blank_cursor = c;
+                }
+            }
+        }
+    }
     set_wm_props(p, title);
     XMapWindow(p->dpy, p->win);
     XFlush(p->dpy);
@@ -269,6 +293,7 @@ static void x11_close(PbxWindowBackend *self) {
     X11Priv *p = self->priv;
     if (!p) return;
     if (p->dpy) {
+        if (p->blank_cursor != None) XFreeCursor(p->dpy, p->blank_cursor);
         XDestroyWindow(p->dpy, p->win);
         XCloseDisplay(p->dpy);
     }

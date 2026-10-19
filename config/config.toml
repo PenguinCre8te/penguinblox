@@ -14,6 +14,10 @@ user_agent = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like G
 abis = ["arm64-v8a"]
 # Backend: auto | wayland | x11
 display = "auto"
+# Device profile the app sees: "desktop" (desktop UI, keyboard + mouse, the
+# engine draws its own cursor and the OS pointer is hidden) or "mobile" (phone
+# touch UI, no keyboard, the OS pointer stays visible). PBX_PLATFORM overrides.
+platform = "desktop"
 window_width = 1280
 window_height = 720
 window_title = "PenguinBlox"

@@ -78,16 +78,27 @@ static struct {
      * overrides individual entries. */
     int act[8];
     float scale;    /* window px -> engine logical units ($PBX_INPUT_SCALE) */
-    /* auto-tap self test (up to 4 taps) */
+    /* Desktop wheel -> engine. Both X11 and Wayland report a wheel click with
+     * the same sign (positive = wheel down / content up), which is the opposite
+     * of what the engine's UI scrolling wants, and one click is ~3x too much
+     * travel; $PBX_WHEEL_SIGN / $PBX_WHEEL_SCALE tune both. */
+    float wheel_sign;
+    float wheel_scale;
+    /* auto-tap self test (up to 4 taps): "m:x,y@s<swap>" moves without clicking,
+     * "x,y@s<swap>" clicks, "@<seconds>" times it off the wall clock instead. */
     struct {
         float x, y;
         double at;
+        long at_swap;   /* fire once the EGL swap counter reaches this (-1: off) */
+        double rel_at;  /* when to release a click */
+        int click;      /* 0 = move only (cursor probe) */
         int fired, stage;
+        float px, py;   /* previous injected position, for dx/dy */
     } taps[4];
     int ntaps;
     struct timespec t0;
     unsigned long *swap;   /* eglwrap's swap counter, for timing diagnostics */
-} g;
+} g = { .wheel_sign = -1.0f, .wheel_scale = 1.0f / 3.0f };
 
 /* ---- evdev -> android.view.KeyEvent keycodes ------------------------------ */
 
@@ -124,6 +135,28 @@ static int A(int action) {
     return (action >= 0 && action < 8) ? g.act[action] : action;
 }
 
+/* Diagnostic (trace only): how the engine re-scales our mouse coordinates.
+ *
+ * nativePassMouseMove/Button/Wheel do not use the coordinates as given. They
+ * call 0x59db550(ctx) and, when the float at +1200 of the returned object is
+ * > 0 and != 1.0, multiply x, y, dx and dy by its reciprocal (the button path
+ * does the same to its two ints). ctx is the singleton GetSingleton(4) returns
+ * (0x23437d8), i.e. the static at 0x6d7a850, and the natives are entered from
+ * *this* thread, so calling the same getter here is as safe as the engine's own
+ * call. Prints the factor so "the cursor does not line up" has a number. */
+static float pbx_input_engine_scale(void) {
+    if (!g.pass_input) return -1.0f;
+    Dl_info di;
+    if (!dladdr((void *)g.pass_input, &di) || !di.dli_fbase) return -1.0f;
+    unsigned char *base = (unsigned char *)di.dli_fbase;
+    void *(*get_obj)(void *) = (void *(*)(void *))(void *)(base + 0x59db550);
+    void *obj = get_obj((void *)(base + 0x6d7a850));
+    if (!obj) return 0.0f;
+    float v = 1.0f;
+    memcpy(&v, (unsigned char *)obj + 1200, sizeof v);
+    return v;
+}
+
 static void do_touch(int action, float x, float y, int id) {
     if (!g.pass_input) return;
     if (g.trace)
@@ -134,7 +167,12 @@ static void do_touch(int action, float x, float y, int id) {
 
 static void do_mouse_move(float x, float y, float dx, float dy) {
     if (!g.mouse_move) return;
-    if (g.trace) fprintf(stderr, "[input] mouse.move x=%.1f y=%.1f dx=%.1f dy=%.1f\n", x, y, dx, dy);
+    if (g.trace) {
+        float s = pbx_input_engine_scale();
+        fprintf(stderr, "[input] mouse.move x=%.1f y=%.1f dx=%.1f dy=%.1f  scale=%.4f "
+                        "-> engine (%.1f,%.1f)\n",
+                x, y, dx, dy, s, s > 0 ? x / s : x, s > 0 ? y / s : y);
+    }
     g.mouse_move(pbx_jni_env(), g.input_cls, x, y, dx, dy);
 }
 
@@ -146,7 +184,8 @@ static void do_mouse_button(float x, float y, int down, int button) {
 
 static void do_wheel(float x, float y, float d) {
     if (!g.mouse_wheel) return;
-    if (g.trace) fprintf(stderr, "[input] mouse.wheel x=%.1f y=%.1f d=%.1f\n", x, y, d);
+    d *= g.wheel_sign * g.wheel_scale;
+    if (g.trace) fprintf(stderr, "[input] mouse.wheel x=%.1f y=%.1f d=%.2f\n", x, y, d);
     g.mouse_wheel(pbx_jni_env(), g.input_cls, x, y, d);
 }
 
@@ -187,6 +226,10 @@ static void engine_sink(const PbxInputEvent *ev, void *user) {
         g.pointer_down = ev->pressed;
         if (g.mode & 1) do_touch(A(ev->pressed ? PBX_ACT_DOWN : PBX_ACT_UP), ev->x, ev->y, 0);
         if (g.mode & 2) do_mouse_button(ev->x, ev->y, ev->pressed, ev->button);
+        if (g.trace) {
+            static int probed;
+            if (!probed++) pbx_input_probe_gate();
+        }
         break;
 
     case PBX_EV_POINTER_WHEEL:
@@ -229,11 +272,16 @@ void pbx_input_attach(void *handle) {
     if (!handle) return;
 
     const char *mode = getenv("PBX_INPUT_MODE");
-    if (!mode || !*mode) mode = "touch";
+    if (!mode || !*mode) mode = pbx_desktop_profile() ? "mouse" : "touch";
     if (strcmp(mode, "mouse") == 0) g.mode = 2;
     else if (strcmp(mode, "both") == 0) g.mode = 3;
-    else g.mode = 1; /* touch (default: the client reports isTouchDevice=1) */
-    g.keys_on = getenv("PBX_INPUT_KEYS") != NULL;
+    else g.mode = 1; /* touch (the default when the client reports isTouchDevice=1) */
+    /* A desktop window needs the keyboard (text fields, in-game controls);
+     * the mobile shell has no keyboard. PBX_INPUT_KEYS=0/1 overrides. */
+    {
+        const char *k = getenv("PBX_INPUT_KEYS");
+        g.keys_on = k && *k ? (atoi(k) != 0) : pbx_desktop_profile();
+    }
     g.trace = getenv("PBX_TRACE_INPUT") != NULL;
 
     /* The Java client rewrites MotionEvent actions into the engine's own input
@@ -268,10 +316,17 @@ void pbx_input_attach(void *handle) {
             g.scale = (float)atof(sc);
         } else {
             const char *ds = getenv("PBX_DPI_SCALE");
-            float dpi = ds && *ds ? (float)atof(ds) : 2.0f;
+            float dpi = ds && *ds ? (float)atof(ds) : pbx_default_dpi_scale();
             g.scale = dpi > 0 ? 1.0f / dpi : 1.0f;
         }
         if (g.scale <= 0) g.scale = 1.0f;
+    }
+
+    {
+        const char *ws = getenv("PBX_WHEEL_SIGN");
+        const char *wc = getenv("PBX_WHEEL_SCALE");
+        if (ws && *ws) g.wheel_sign = (float)atof(ws);
+        if (wc && *wc) g.wheel_scale = (float)atof(wc);
     }
 
     const char *nm = getenv("PBX_AUTO_TAP");
@@ -280,15 +335,29 @@ void pbx_input_attach(void *handle) {
         snprintf(buf, sizeof buf, "%s", nm);
         for (char *tok = strtok(buf, ";"); tok && g.ntaps < 4; tok = strtok(NULL, ";")) {
             float x = 0, y = 0, t = 12.0f;
-            /* "x,y@t" (seconds) or legacy "x,y,t" */
-            int n = sscanf(tok, "%f,%f@%f", &x, &y, &t);
-            if (n < 2) n = sscanf(tok, "%f,%f,%f", &x, &y, &t);
-            if (n >= 2) {
-                g.taps[g.ntaps].x = x * g.scale;
-                g.taps[g.ntaps].y = y * g.scale;
-                g.taps[g.ntaps].at = t > 0 ? (double)t : 12.0;
-                g.ntaps++;
+            long at_swap = -1;
+            int click = 1;
+            char *body = tok;
+            if (body[0] == 'm' && body[1] == ':') { click = 0; body += 2; }
+            char *at = strchr(body, '@');
+            if (at) *at = '\0';
+            /* legacy "x,y,t" still works for the plain tap form */
+            int n = sscanf(body, "%f,%f,%f", &x, &y, &t);
+            if (n < 2) continue;
+            if (at) {
+                const char *sp = at + 1;
+                if (*sp == 's') at_swap = strtol(sp + 1, NULL, 10);   /* swap count */
+                else t = (float)atof(*sp == '#' ? sp + 1 : sp);       /* seconds */
             }
+            g.taps[g.ntaps].x = x * g.scale;
+            g.taps[g.ntaps].y = y * g.scale;
+            g.taps[g.ntaps].at = t > 0 ? (double)t : 12.0;
+            g.taps[g.ntaps].at_swap = at_swap;
+            g.taps[g.ntaps].rel_at = 0;
+            g.taps[g.ntaps].click = click;
+            g.taps[g.ntaps].fired = g.taps[g.ntaps].stage = 0;
+            g.taps[g.ntaps].px = g.taps[g.ntaps].py = 0;
+            g.ntaps++;
         }
         if (g.ntaps) clock_gettime(CLOCK_MONOTONIC, &g.t0);
     }
@@ -312,9 +381,9 @@ void pbx_input_attach(void *handle) {
     g.active = (g.pass_input || g.mouse_move || g.mouse_button || g.pass_key) ? 1 : 0;
     pbx_input_set_sink(engine_sink, NULL);
 
-    fprintf(stderr, "[input] attached (mode=%s keys=%d taps=%d) passInput=%p mouseMove=%p "
+    fprintf(stderr, "[input] attached (mode=%s keys=%d taps=%d scale=x%.3f) passInput=%p mouseMove=%p "
                     "mouseButton=%p key=%p\n",
-            mode, g.keys_on, g.ntaps, (void *)g.pass_input, (void *)g.mouse_move,
+            mode, g.keys_on, g.ntaps, g.scale, (void *)g.pass_input, (void *)g.mouse_move,
             (void *)g.mouse_button, (void *)g.pass_key);
 }
 
@@ -343,12 +412,31 @@ void pbx_input_probe_gate(void) {
     if (!g.pass_input || !dladdr((void *)g.pass_input, &di) || !di.dli_fbase) return;
     unsigned char *base = (unsigned char *)di.dli_fbase;
     unsigned char *ctx = base + 0x6d7a850;
-    void **field = (void **)(ctx + 2464);
-    void *v = *field;
-    fprintf(stderr, "[input] gate [ctx+2464]=%p", v);
-    if (v && pbx_readable(v)) {
-        void **inner = (void **)((unsigned char *)v + 8);
-        fprintf(stderr, " [[ctx+2464]+8]=%p", *inner);
+
+    /* The input natives all start with the same guard:
+     *     ldr x8, [ctx, #N] ; cbz x8 -> return
+     *     ldr x8, [x8, #8]  ; cbz x8 -> return
+     * with a *different* N per input kind:
+     *     nativePassInput       -> ctx+2464  (touch)
+     *     nativePassMouseMove   -> ctx+2424
+     *     nativePassMouseButton -> ctx+2408
+     * Dump the neighbourhood so it is obvious which of them are still null
+     * (a null guard silently drops that event kind). */
+    fprintf(stderr, "[input] ctx=%p", (void *)ctx);
+    for (int off = 2384; off <= 2472; off += 8)
+        fprintf(stderr, " [+%d]=%p", off, *(void **)(ctx + off));
+    fprintf(stderr, "\n");
+    static const int gates[] = {2408, 2424, 2464};
+    for (unsigned i = 0; i < sizeof gates / sizeof gates[0]; i++) {
+        void *v = *(void **)(ctx + gates[i]);
+        if (v && pbx_readable(v)) {
+            void *inner = *(void **)((unsigned char *)v + 8);
+            fprintf(stderr, "[input] gate ctx+%d = %p  [+8]=%p%s\n", gates[i], v, inner,
+                    inner ? "" : "   <-- SECOND CHECK FAILS (events dropped)");
+        } else {
+            fprintf(stderr, "[input] gate ctx+%d = %p  <-- NULL GATE (events dropped)\n",
+                    gates[i], v);
+        }
     }
     /* The context object holds a table of named guards (entry 0 is
      * "WindowInputGuard1"); printing a few entries self-checks the address
@@ -376,24 +464,31 @@ void pbx_input_auto_tap_tick(int frame) {
     for (int i = 0; i < g.ntaps; i++) {
         float x = g.taps[i].x, y = g.taps[i].y;
         unsigned long sw = g.swap ? *g.swap : 0;
-        if (!g.taps[i].fired && t >= g.taps[i].at) {
+        int due = (g.taps[i].at_swap >= 0) ? ((long)sw >= g.taps[i].at_swap)
+                                          : (t >= g.taps[i].at);
+        if (!g.taps[i].fired && due) {
             g.taps[i].fired = 1;
             g.taps[i].stage = 1;
-            fprintf(stderr, "[input] auto-tap[%d] DOWN at (%.1f,%.1f) win / (%.1f,%.1f) logical t=%.1fs swap=%lu\n",
-                    i, x / g.scale, y / g.scale, x, y, t, sw);
+            g.taps[i].rel_at = t + 0.15;
+            float dx = x - g.taps[i].px, dy = y - g.taps[i].py;
+            g.taps[i].px = x;
+            g.taps[i].py = y;
+            fprintf(stderr, "[input] probe[%d] %s at (%.1f,%.1f) win / (%.1f,%.1f) logical "
+                            "swap=%lu t=%.1fs\n",
+                    i, g.taps[i].click ? "CLICK" : "move", x / g.scale, y / g.scale, x, y, sw, t);
             if (g.trace) pbx_input_probe_gate();
-            if (g.mode & 1) do_touch(A(PBX_ACT_DOWN), x, y, 0);
+            if ((g.mode & 1) && g.taps[i].click) do_touch(A(PBX_ACT_DOWN), x, y, 0);
             if (g.mode & 2) {
-                do_mouse_move(x, y, 0, 0);
-                do_mouse_button(x, y, 1, 0);
+                do_mouse_move(x, y, dx, dy);
+                if (g.taps[i].click) do_mouse_button(x, y, 1, 0);
             }
             continue;
         }
         /* Release 150 ms later so the engine sees a real press/release pair. */
-        if (g.taps[i].stage == 1 && t >= g.taps[i].at + 0.15) {
+        if (g.taps[i].click && g.taps[i].stage == 1 && t >= g.taps[i].rel_at) {
             g.taps[i].stage = 2;
-            fprintf(stderr, "[input] auto-tap[%d] UP at (%.1f,%.1f) win / (%.1f,%.1f) logical t=%.1fs swap=%lu\n",
-                    i, x / g.scale, y / g.scale, x, y, t, sw);
+            fprintf(stderr, "[input] probe[%d] RELEASE at (%.1f,%.1f) win / (%.1f,%.1f) logical swap=%lu t=%.1fs\n",
+                    i, x / g.scale, y / g.scale, x, y, sw, t);
             if (g.mode & 1) do_touch(A(PBX_ACT_UP), x, y, 0);
             if (g.mode & 2) do_mouse_button(x, y, 0, 0);
         }

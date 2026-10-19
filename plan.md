@@ -349,6 +349,48 @@ use `PT_DYNAMIC`, not sections.
    subsurface, JS↔native bridge, cookies shared both ways). The external path is
    the smallest first step the plan called for.
 
+**P10 — desktop UI: device profile, desktop controls, keyboard — in progress**
+ 1. The universal client renders a *phone* UI (bottom tab bar, touch
+    affordances) because the platform answers say so. Nothing in
+    `GlobalBasicSettings_13.xml` (that is `UserGameSettings` — camera/controls)
+    switches it: the lever is the **device profile** the engine reads at startup,
+    so the loader answers `Activity.isTouchDevice() == false`,
+    `isMouseDevice() == true` and reports `dpiScale` `1.0` (1 logical pixel per
+    physical pixel). The shell then picks its desktop layout — the side
+    navigation rail, hover menus and desktop scrollbars (confirmed on screen).
+ 2. Selection: `PBX_PLATFORM=desktop|mobile`, driven by `config/config.toml`
+    `[runtime] platform` (default **desktop** — this is a desktop port); the
+    environment variable overrides the config. The profile also picks the input
+    mode (`mouse` vs `touch`), whether the keyboard is delivered, and whether the
+    compositor cursor is hidden.
+ 3. Pointer density was the cursor-alignment bug: both backends defaulted the
+    pointer density to a hardcoded `2.0` while the engine was told
+    `dpiScale = 1.0`, so every real pointer coordinate was halved (correct at the
+    top-left, sliding off toward the bottom-right). Both now use
+    `pbx_default_dpi_scale()`, and the same constant is reported from the
+    `dpiScale`/`isTouchDevice` JNI answers.
+ 4. **OS cursor**: the engine paints its own cursor from
+    `assets/content/textures/Cursors/KeyboardMouse/*`, so the compositor arrow
+    was a second cursor. Wayland now unsets it
+    (`wl_pointer_set_cursor(…, NULL, …)`) and X11 installs a 1×1 transparent
+    pixmap cursor; both only on the desktop profile (a touch profile has no
+    engine cursor, so the OS one stays).
+ 5. **Keyboard**: the translation existed but was gated off by default
+    (`PBX_INPUT_KEYS` unset ⇒ every key dropped in `do_key()`). The desktop
+    profile enables it; evdev scancodes map to `android.view.KeyEvent` codes
+    (letters, digits, space, enter, esc, tab, backspace, delete,
+    shift/ctrl/alt, arrows).
+ 6. **Scroll**: a wheel notch is the *inverse* of an Android touch drag and far
+    larger than a finger flick, so `do_wheel()` sends `delta × sign × scale`
+    (`PBX_WHEEL_SIGN=-1`, `PBX_WHEEL_SCALE=1/3`).
+ 7. ✅ *Accept (partial):* the desktop layout renders, the pointer is aligned,
+    the OS cursor is gone (engine cursor visible), scrolling is reversed and
+    damped, and `./pbx join` runs a live game with the desktop profile. Still
+    open: the app-shell **Join** button (it launches the game activity through
+    Java — the fake JVM has no activity stack; `./pbx join` supplies the same
+    `StartGameParams` directly), and a logged-in shell whose stored state hangs
+    at startup (bisecting `LocalStorage/appStorage.json`).
+
 ## 7. Risks & mitigations
 
 | Risk | Mitigation |

@@ -68,14 +68,18 @@ static jboolean impl_false(JNIEnv *e, jobject self, const jvalue *a) {
     return 0;
 }
 
+/* The Java-visible Activity methods must agree with the PlatformParams fields
+ * the engine also reads (isTouchDevice / dpiScale); in the desktop profile the
+ * old hardcoded 1 / 2.0 left TouchEnabled true and halved every pointer
+ * coordinate. */
 static jboolean impl_isTouchDevice(JNIEnv *e, jobject self, const jvalue *a) {
     (void)e; (void)self; (void)a;
-    return 1;
+    return pbx_desktop_profile() ? 0 : 1;
 }
 
 static jfloat impl_dpiScale(JNIEnv *e, jobject self, const jvalue *a) {
     (void)e; (void)self; (void)a;
-    return 2.0f;
+    return pbx_default_dpi_scale();
 }
 
 /* ---- object getters ---- */
@@ -329,6 +333,28 @@ void pbx_app_params_register(void) {
  * (and an all-NULL assetFolderPath). Serve sane desktop-ish values instead.
  * ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ *
+ * Device profile.
+ *
+ * The engine asks the platform what kind of device it is and reports it to
+ * Lua as UserInputService.TouchEnabled / .MouseEnabled / .KeyboardEnabled.
+ * The universal app picks its *mobile* UI from that, so the desktop UI needs
+ * the desktop answer. PBX_PLATFORM=desktop|mobile selects it.
+ * ------------------------------------------------------------------ */
+
+int pbx_desktop_profile(void) {
+    /* Desktop is the default: this is a desktop port. `./pbx` maps the
+     * [runtime] platform config key onto PBX_PLATFORM; PBX_PLATFORM=mobile
+     * (config: platform = "mobile") selects the phone UI instead. */
+    const char *p = getenv("PBX_PLATFORM");
+    if (!p || !*p) p = "desktop";
+    return strcmp(p, "desktop") == 0;
+}
+
+/* UI density: the mobile shell is laid out for a ~2x phone density, a desktop
+ * window wants 1 logical pixel per physical pixel. */
+float pbx_default_dpi_scale(void) { return pbx_desktop_profile() ? 1.0f : 2.0f; }
+
 static int known_i(const char *name, jint *out) {
     if (!strcmp(name, "viewportWidthMm")) {
         const char *v = getenv("PBX_VIEWPORT_W_MM");
@@ -346,7 +372,7 @@ static int known_i(const char *name, jint *out) {
 static int known_f(const char *name, jfloat *out) {
     if (!strcmp(name, "dpiScale")) {
         const char *v = getenv("PBX_DPI_SCALE");
-        float base = v ? (float)atof(v) : 2.0f;
+        float base = v ? (float)atof(v) : pbx_default_dpi_scale();
         /* Fold in the compositor's buffer scale: the engine lays its UI out in
          * viewport pixels / dpiScale, so multiplying the density by the scale
          * keeps the logical UI size constant across HiDPI outputs. */
@@ -357,8 +383,9 @@ static int known_f(const char *name, jfloat *out) {
 }
 
 static int known_z(const char *name, jboolean *out) {
-    if (!strcmp(name, "isTouchDevice")) { *out = 1; return 1; }
-    if (!strcmp(name, "isMouseDevice")) { *out = 0; return 1; }
+    /* The app shell chooses mobile vs desktop UI from these. */
+    if (!strcmp(name, "isTouchDevice")) { *out = !pbx_desktop_profile(); return 1; }
+    if (!strcmp(name, "isMouseDevice")) { *out = pbx_desktop_profile(); return 1; }
     if (!strcmp(name, "isKeyboardDevice")) { *out = 1; return 1; }
     if (!strcmp(name, "isTablet")) { *out = 0; return 1; }
     if (!strcmp(name, "isUnder13")) { *out = 0; return 1; }

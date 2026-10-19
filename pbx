@@ -220,6 +220,9 @@ def loader_env(boot_level: str) -> dict[str, str]:
     # setdefault: an explicit PBX_BACKEND/PBX_BOOT_LEVEL in the environment wins
     # over the config file and the command's own default.
     env.setdefault("PBX_BACKEND", cfg["runtime"].get("display", "auto"))
+    # Device profile: "desktop" (desktop UI) or "mobile" (touch UI). See
+    # config/config.toml [runtime] platform.
+    env.setdefault("PBX_PLATFORM", cfg["runtime"].get("platform", "desktop"))
     env["PBX_ROBLOX_VERSION"] = roblox_version()
     env.setdefault("PBX_BOOT_LEVEL", boot_level)
     # An explicit PBX_CLIENT_SETTINGS (inline JSON) is a debug override and wins

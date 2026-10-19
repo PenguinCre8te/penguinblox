@@ -147,6 +147,9 @@ int main(int argc, char **argv) {
     }
 
     fprintf(stderr, "[loader] root=%s boot_level=%d version=%s\n", root, boot_level, version);
+    fprintf(stderr, "[loader] platform=%s (dpiScale x%.2f, os cursor %s)\n",
+            pbx_desktop_profile() ? "desktop" : "mobile", (double)pbx_default_dpi_scale(),
+            pbx_desktop_profile() ? "hidden" : "visible");
 
     /* --- display (skipped for --probe) --- */
     PbxWindowBackend *display = NULL;

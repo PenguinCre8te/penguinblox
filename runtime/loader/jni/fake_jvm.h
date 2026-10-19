@@ -145,6 +145,12 @@ void pbx_webview_init(void *handle);
 int pbx_webview_external(void);
 void pbx_webview_open(const char *url);
 
+/* Device profile (app_bridge.c): PBX_PLATFORM=desktop|mobile. The engine asks
+ * the platform whether it is a touch device; that answer is what makes the
+ * universal app pick its mobile UI. */
+int pbx_desktop_profile(void);
+float pbx_default_dpi_scale(void);
+
 /* generic unimplemented vtable slot */
 int64_t pbx_jni_unimpl(void);
 

@@ -1,6 +1,7 @@
 /* Wayland backend: wl_surface + xdg-shell + wl_egl_window (EGLNativeWindowType). */
 #include "window.h"
 #include "anw_contract.h"
+#include "fake_jvm.h"   /* pbx_default_dpi_scale() */
 
 #include <poll.h>
 #include <stdio.h>
@@ -39,6 +40,7 @@ typedef struct {
     struct wl_egl_window *egl_win;
     int configured;
     int closed;
+    int hide_cursor;   /* PBX_HIDE_OS_CURSOR: the engine draws its own cursor */
     int pending_w, pending_h;   /* pending logical (surface-local) size */
     /* current pointer state */
     float px, py;
@@ -48,7 +50,7 @@ typedef struct {
     /* scaling: the EGL buffer is logical * buf_scale; input coordinates arrive
      * in logical surface units and are multiplied by in_scale to match the
      * engine's (physical / density) convention. */
-    float dpi;          /* PBX_DPI_SCALE, default 2.0 */
+    float dpi;          /* PBX_DPI_SCALE, default pbx_default_dpi_scale() */
     float in_scale;     /* incoming logical px -> engine units */
     float in_scale_override; /* PBX_INPUT_SCALE (0 = derive from dpi) */
     float buf_scale;    /* effective buffer scale (logical -> buffer px) */
@@ -98,6 +100,10 @@ static void pointer_enter(void *data, struct wl_pointer *ptr, uint32_t serial,
     WlPriv *p = data;
     if (surf != p->surface) return;
     p->p_in_surface = 1;
+    /* The engine draws its own cursor (a KeyboardMouse sprite) at the position
+     * we feed it, so the compositor's arrow is a second, misaligned pointer.
+     * A NULL surface unsets the cursor; PBX_HIDE_OS_CURSOR=0 keeps it. */
+    if (p->hide_cursor) wl_pointer_set_cursor(ptr, serial, NULL, 0, 0);
     p->px = (float)wl_fixed_to_double(sx) * p->in_scale;
     p->py = (float)wl_fixed_to_double(sy) * p->in_scale;
     trace_ev("pointer.enter", p->px, p->py, 0, 0, 0, 0);
@@ -531,10 +537,17 @@ static int wl_open(PbxWindowBackend *self, int w, int h, const char *title) {
     const char *isc = getenv("PBX_INPUT_SCALE");
     p->in_scale_override = (isc && *isc) ? (float)atof(isc) : 0.f;
     const char *ds = getenv("PBX_DPI_SCALE");
-    p->dpi = ds && *ds ? (float)atof(ds) : 2.0f;
+    p->dpi = ds && *ds ? (float)atof(ds) : pbx_default_dpi_scale();
     if (p->dpi <= 0) p->dpi = 1.0f;
     p->in_scale = p->in_scale_override > 0.f ? p->in_scale_override : 1.0f / p->dpi;
     p->int_scale = 1;
+    {
+        const char *hc = getenv("PBX_HIDE_OS_CURSOR");
+        /* The desktop profile paints its own cursor (the engine's cursor
+         * textures), so the compositor arrow would be a double cursor. A touch
+         * (mobile) profile has no engine cursor, so keep the OS one. */
+        p->hide_cursor = hc && *hc ? (atoi(hc) != 0) : pbx_desktop_profile();
+    }
     /* PBX_TEST_SCALE=<s>: pretend the compositor asked for this buffer scale.
      * Lets the HiDPI path be exercised on a scale-1 desktop. Debug hook. */
     {
@@ -641,9 +654,9 @@ static int wl_open(PbxWindowBackend *self, int w, int h, const char *title) {
     apply_scale(p); /* sizes the buffer + publishes to the ANativeWindow */
     fprintf(stderr,
             "[wayland] window ready %dx%d logical -> %dx%d buffer "
-            "(scale %.2f, decorations=%s, configured=%d)\n",
+            "(scale %.2f, input x%.2f, decorations=%s, configured=%d)\n",
             p->logical_w, p->logical_h, self->width, self->height, p->buf_scale,
-            p->deco ? "server-side requested" : "none", p->configured);
+            p->in_scale, p->deco ? "server-side requested" : "none", p->configured);
     return 0;
 }
 

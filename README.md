@@ -35,6 +35,7 @@ copy with neutralised version references is what actually gets loaded.
 | P7 | **Join a game** from the loader (`./pbx join`) | done — see *Joining a game* |
 | P8 | Real desktop window: titlebar, resize, HiDPI scaling | done — see *Window & scaling* |
 | P9 | WebView: page URLs intercepted and opened in the host browser | done — see *Web pages* |
+| P10 | Desktop UI: desktop device profile, keyboard/mouse, cursor & scroll tuning | in progress — see *Device profile* |
 
 `./pbx run` boots the engine through the full bring-up sequence: the window
 appears, the app shell starts, the DataModel loads
@@ -139,6 +140,45 @@ Reverse-engineering notes that matter if the engine version changes:
   `./pbx inspect`) read `DT_SYMTAB`/`DT_STRTAB` through `PT_DYNAMIC` and count
   the table via `DT_GNU_HASH`, not through sections.
 
+## Device profile (desktop UI vs phone UI)
+
+The universal client picks its whole UI from what the platform tells it the
+device is, so PenguinBlox answers as a **desktop** by default and the app renders
+its desktop layout (side nav rail, mouse-hover menus, no touch affordances).
+
+* **`config/config.toml`**
+  ```toml
+  [runtime]
+  platform = "desktop"   # or "mobile"
+  ```
+  `PBX_PLATFORM=desktop|mobile` in the environment overrides the config (the
+  same override works for `./pbx run`, `./pbx join` and a bare
+  `workspace/bin/loader`).
+* The profile flips the platform answers the engine reads —
+  `Activity.isTouchDevice()` / `isMouseDevice()`, the `PlatformParams` fields —
+  **and** the matching input/mouse defaults:
+
+  | | `desktop` (default) | `mobile` |
+  |---|---|---|
+  | `TouchEnabled` / `MouseEnabled` in Lua | false / true | true / false |
+  | density (`dpiScale`) | `1.0` (1 logical px = 1 physical px) | `2.0` |
+  | default `PBX_INPUT_MODE` | `mouse` | `touch` |
+  | keyboard | on | off |
+  | OS pointer | **hidden** (the engine draws its own cursor) | **visible** |
+
+* **The OS cursor.** In the desktop profile the engine paints its own
+  cursor textures, so the compositor arrow would be a double cursor: the loader
+  hides it (`wl_pointer_set_cursor(…, NULL, …)` on Wayland, a 1×1 transparent
+  pixmap cursor on X11). In the `mobile` profile there is no engine cursor, so
+  the OS pointer is left alone. `PBX_HIDE_OS_CURSOR=1`/`0` forces either way.
+  The run log states what was chosen:
+  ```
+  [loader] platform=desktop (dpiScale x1.00, os cursor hidden)
+  ```
+* **Scrolling.** Desktop scroll directions are the *inverse* of Android touch
+  drags, and a wheel notch is much larger than a finger flick, so a wheel event
+  is sent as `delta × PBX_WHEEL_SIGN × PBX_WHEEL_SCALE` (defaults `-1` and `1/3`).
+
 ## Input
 
 The Java client does not forward `android.view.MotionEvent` codes verbatim: its
@@ -147,8 +187,9 @@ states before calling the natives, and it divides every coordinate by the
 display density. Both facts are reproduced by the loader:
 
 * **Coordinates** are surface-local pixels divided by the reported density
-  (`PBX_DPI_SCALE`, default `2.0`), so with a 1280×720 window the engine sees a
-  640×360 logical space. Override with `PBX_INPUT_SCALE`. On a scaled display
+  (`PBX_DPI_SCALE`, default `1.0` on the desktop profile and `2.0` on mobile),
+  so with a 900×600 desktop window the engine sees a 900×600 logical space.
+  Override with `PBX_INPUT_SCALE`. On a scaled display
   the density the engine is told already includes the compositor's buffer scale
   (see *Window & scaling*), so this mapping is unaffected by HiDPI.
 * **Actions**: `ACTION_DOWN` → `0` (*Begin*), `ACTION_MOVE` → `1` (*Change*),
@@ -156,10 +197,13 @@ display density. Both facts are reproduced by the loader:
   codes leaves GUI buttons latched (a press looks like *Begin* + *Change*).
   `PBX_ACTION_MAP="android=engine,…"` overrides individual entries.
 
-`PBX_INPUT_MODE` selects what a pointer does: `touch` (default — the client
-reports `isTouchDevice=1`), `mouse`, or `both`. Keyboard events are off unless
-`PBX_INPUT_KEYS=1` is set. `PBX_TRACE_INPUT=1` logs every translated event
-along with the engine's input-context state.
+`PBX_INPUT_MODE` selects what a pointer does: `mouse` on the desktop profile
+(its default), `touch` on the mobile profile, or `both`. Keyboard events are
+delivered on the desktop profile (`mobile` leaves them off; `PBX_INPUT_KEYS=1`
+or `=0` forces it either way) and are mapped from evdev scancodes to
+`android.view.KeyEvent` keycodes — letters, digits, space, enter, esc, tab,
+backspace, delete, shift/ctrl/alt and the arrows. `PBX_TRACE_INPUT=1` logs every
+translated event along with the engine's input-context state.
 
 ## Window & scaling
 
@@ -418,6 +462,7 @@ user_agent      = "…"
 [runtime]
 abis           = ["arm64-v8a"]
 display        = "auto"                      # auto | wayland | x11
+platform       = "desktop"                   # desktop | mobile (device profile / UI)
 window_width   = 1280
 window_height  = 720
 window_title   = "PenguinBlox"
@@ -436,6 +481,7 @@ Everything else is environment-driven (all optional):
 |---|---|---|
 | `PBX_BOOT_LEVEL` | `5` for `run`, `2` for `probe` | how far through the bring-up sequence to go (1–5); 5 is needed for rendering |
 | `PBX_BACKEND` | from config | `auto` \| `wayland` \| `x11` |
+| `PBX_PLATFORM` | from config (`desktop`) | `desktop` (desktop UI) \| `mobile` (touch UI); see *Device profile* |
 | `PBX_ROOT` | repo root | base for all relative paths |
 | `PBX_ROBLOX_VERSION` | from cache state | version string reported to the engine |
 | `PBX_CONTENT_DIR` | `workspace/apk/assets/content` | where the engine's content roots live |
@@ -445,7 +491,7 @@ Everything else is environment-driven (all optional):
 | `PBX_BASE_URL` | Roblox production | `nativeSetBaseUrl` |
 | `PBX_API_BASE_URL` | derived from `PBX_BASE_URL` | `nativeSetApiBaseUrl` (host swap) |
 | `PBX_HTTP_PROXY_HOST` / `PBX_HTTP_PROXY_PORT` | unset | `nativeSetHttpClientProxy` |
-| `PBX_DPI_SCALE` | `2.0` | density reported to the engine; also drives the input scale |
+| `PBX_DPI_SCALE` | from profile (`1.0` desktop, `2.0` mobile) | density reported to the engine; also drives the input scale |
 | `PBX_VIEWPORT_W_MM` / `PBX_VIEWPORT_H_MM` | `64` / `114` | physical viewport size reported in `PlatformParams` |
 | `PBX_OS_VERSION` | `34` | Android API level the engine sees as `DeviceStaticParams.osVersion` (must be numeric, **not** a release name); below `26` the app shows the "no longer supports Android 6 and 7" takeover |
 | `PBX_DEVICE_MODEL` | `PenguinBlox` | `deviceName` / `deviceSku` / `socModel` in `DeviceStaticParams` |
@@ -454,10 +500,13 @@ Input:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PBX_INPUT_MODE` | `touch` | `touch` \| `mouse` \| `both` |
+| `PBX_INPUT_MODE` | from profile (`mouse` desktop, `touch` mobile) | `touch` \| `mouse` \| `both` |
 | `PBX_INPUT_SCALE` | `1/PBX_DPI_SCALE` | surface px → logical unit multiplier |
 | `PBX_ACTION_MAP` | (see above) | override MotionEvent → engine-state mapping |
-| `PBX_INPUT_KEYS` | off | forward keyboard events |
+| `PBX_INPUT_KEYS` | from profile (on desktop, off mobile) | forward keyboard events |
+| `PBX_HIDE_OS_CURSOR` | from profile (hidden on desktop, visible on mobile) | `1`/`0` force the compositor pointer |
+| `PBX_WHEEL_SIGN` | `-1` | wheel direction (desktop reverses Android's touch-drag scroll) |
+| `PBX_WHEEL_SCALE` | `1/3` | wheel travel multiplier |
 | `PBX_AUTO_TAP` | unset | `"x,y@t[;x,y@t…]"` — synthetic taps in **window pixels** at `t` seconds (max 4) |
 | `PBX_TEST_SCALE` | unset | lock the buffer scale (test the HiDPI path on a scale-1 desktop) |
 | `PBX_TEST_RESIZE` | unset | `"<sec>:fullscreen"` \| `"<sec>:<W>x<H>"` — force a resize without a mouse |
@@ -521,7 +570,7 @@ The offsets are per engine build; re-run the tool after changing
 | Window appears but stays black | look at the EGL trace (`PBX_TRACE_EGL=1`) and the engine log; `MESA_GL_VERSION_OVERRIDE=3.3` / `MESA_GLES_VERSION_OVERRIDE=3.2` help with picky drivers |
 | Engine log shows `CURLOPT_ERRORBUFFER: error adding trust anchors from file: …/exe/cacert.pem` / `HttpError: Unknown` | the CA bundle is missing: the loader unpacks the APK's `assets/ssl/cacert.pem` into `<PBX_FILES_DIR>/exe/cacert.pem` at boot (clean `workspace/data` if it is stale) |
 | Window renders, but the app sits on its loading screen | usually a login problem: check the readback (`has .ROBLOSECURITY=yes`) and the `app-launch-info` status; a `401` means no/invalid session (*Logging in*) |
-| Home page loads but tapping a game does nothing | UI clicks do not reach the engine; start games with `./pbx join <placeId>` (*Joining a game*) |
+| Home page loads but pressing **Join** does nothing | expected: the button launches the game activity through Java, which the fake JVM has no stack for; start games with `./pbx join <placeId>` (*Joining a game*) |
 | `./pbx join` disconnects with reason `257` | the client-settings document is missing/stale: `rm workspace/cache/clientsettings.json*` and retry so `./pbx` re-fetches it (*Client settings*) |
 | App shows the "Roblox no longer supports Android 6 and 7" takeover | the engine read a `DeviceStaticParams.osVersion` below `26`; check `PBX_OS_VERSION` is a numeric API level (default `34`), not a release name |
 | Window appears but does nothing | check `[loader] … boot_level=` — anything below 5 stops before the render view; `PBX_BOOT_LEVEL=5` (the default for `./pbx run`) |
@@ -537,9 +586,14 @@ The offsets are per engine build; re-run the tool after changing
 
 ## Known limitations
 
-* **Joining is loader-driven, not click-driven.** UI clicks do not reach the
-  engine in this runtime, so a game is started with `./pbx join <placeId>`
-  rather than by tapping it on the home page. This is the supported join route.
+* **Joining is loader-driven, not click-driven.** Clicks do reach the engine
+  (the shell navigates normally), but the shell's **Join** button does not start
+  a game: on Android that button builds a `StartGameParams` and launches the
+  *game* activity through Java (`startActivity`), and the fake JVM has no
+  activity stack, so the request has nowhere to go. A game is started with
+  `./pbx join <placeId> [universe=N]`, which hands the engine the same params
+  object the button would have (see *Joining a game*). This is the supported
+  join route.
 * **Fast flags are still resolved from the settings document, not from Java.**
   The engine's Java-side flag provider is empty
   (`NativeFlagsInitResult.<init>(I)` is not implemented), so runtime FFlag
