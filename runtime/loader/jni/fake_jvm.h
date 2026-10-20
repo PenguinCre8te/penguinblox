@@ -165,9 +165,13 @@ void pbx_debug_poke(void *handle);
 void pbx_webview_init(void *handle);
 
 /* The "open it in the host browser" half of the WebView platform, shared with
- * the openNativeOverlay handler. PBX_WEBVIEW=external|log|off selects it. */
+ * the openNativeOverlay handler. PBX_WEBVIEW=embedded|external|log|off selects
+ * it (embedded is the in-app WebKitGTK window, see browser.h). */
 int pbx_webview_external(void);
 void pbx_webview_open(const char *url);
+/* Tell the engine the page is finished (WebViewProtocol's window-closed
+ * message). Deferred until the embedded browser window closes. */
+void pbx_webview_report_closed(void);
 
 /* Device profile (app_bridge.c): PBX_PLATFORM=desktop|mobile. The engine asks
  * the platform whether it is a touch device; that answer is what makes the

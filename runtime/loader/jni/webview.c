@@ -28,12 +28,20 @@
  * PenguinBlox has no Java, so none of that happens and the page renders blank.
  * This file plays the Java side: the natives above are exported symbols on
  * libroblox.so, so we dlsym and call them directly, register fake-JVM handlers
- * for the callbacks the bus then invokes on us, and give the URL to the host
- * browser (PBX_WEBVIEW=external, the default) or just log it (PBX_WEBVIEW=log).
+ * for the callbacks the bus then invokes on us, and hand the URL to the
+ * embedded browser (loader/browser.c, the default).
+ *
+ * The embedded window matters for the login verification challenge: the
+ * challenge sets cookies *inside* the WebView, and the app's HTTP client only
+ * sees them if the Java side copies them into the engine's CookieJar
+ * (nativeSetMultipleCookies). An external browser cannot do that, which is why
+ * finishing the challenge there never called back. PBX_WEBVIEW=external keeps
+ * the old xdg-open behaviour, "log" only records URLs, "off" disables it.
  *
  * Nothing here patches libroblox; we only drive its public JNI entry points.
  */
 #include "fake_jvm.h"
+#include "browser.h"
 
 #include <dlfcn.h>
 #include <stdio.h>
@@ -148,21 +156,29 @@ static char *json_get_string(const char *json, const char *key) {
 /* handing the page to the host                                        */
 /* ------------------------------------------------------------------ */
 
-/* PBX_WEBVIEW: "external" (default) opens the page in the desktop browser,
- * "log" only records it, "off" disables the platform entirely. Shared with the
+/* PBX_WEBVIEW: "embedded" (default) opens the page in the in-app WebKitGTK
+ * window, "external" hands it to the desktop browser (xdg-open), "log" only
+ * records it, "off" disables the platform entirely. Shared with the
  * openNativeOverlay handler in fake_jvm.c. */
 int pbx_webview_external(void) {
     const char *m = getenv("PBX_WEBVIEW");
     return !(m && (strcmp(m, "off") == 0 || strcmp(m, "log") == 0));
 }
 
+static int webview_embedded(void) {
+    const char *m = getenv("PBX_WEBVIEW");
+    if (m && (strcmp(m, "external") == 0 || strcmp(m, "log") == 0 ||
+              strcmp(m, "off") == 0))
+        return 0;
+    /* The helper is built next to the loader when WebKitGTK is available; if it
+     * is not there, pbx_browser_open falls back to xdg-open for us. */
+    return 1;
+}
+
 void pbx_webview_open(const char *url) {
     if (!url || !*url) return;
-    pid_t pid = fork();
-    if (pid == 0) {
-        execlp("xdg-open", "xdg-open", url, (char *)NULL);
-        _exit(127);
-    }
+    if (webview_embedded() && pbx_browser_open(url)) return;
+    pbx_open_external(url);
 }
 
 /* WebViewProtocol.v() tells the engine the page is finished:
@@ -171,8 +187,12 @@ void pbx_webview_open(const char *url) {
  *
  * The engine keeps its (empty, white) webview overlay up until this arrives, so
  * the app would otherwise sit on a blank screen after we hand the URL off. With
- * it, the shell navigates back to whatever the link was on. */
-static void report_window_closed(void) {
+ * it, the shell navigates back to whatever the link was on.
+ *
+ * With the embedded browser this is deferred until our window closes: the user
+ * is still on the page (completing the verification challenge), and the shell
+ * should not navigate back underneath them. */
+void pbx_webview_report_closed(void) {
     if (!g_publish_raw || !g_bus || !g_env || !g_close_handle_id) return;
     if (getenv("PBX_WEBVIEW_KEEP")) {
         WL("leaving the engine's webview overlay up (PBX_WEBVIEW_KEEP)\n");
@@ -198,13 +218,22 @@ static void handle_window_message(const char *json) {
         char *title = json_get_string(json, "title");
         WL("open window url=%s%s%s\n", url, title ? " title=" : "", title ? title : "");
         if (pbx_webview_external()) {
-            WL("handing %s to the desktop browser (xdg-open)\n", url);
-            pbx_webview_open(url);
+            if (webview_embedded()) {
+                WL("opening %s in the embedded browser\n", url);
+                pbx_webview_open(url);
+            } else {
+                WL("handing %s to the desktop browser (xdg-open)\n", url);
+                pbx_webview_open(url);
+                pbx_webview_report_closed();
+            }
+        } else {
+            pbx_webview_report_closed();
         }
-        report_window_closed();
         free(title);
     } else if (json && *json) {
         WL("window message: %.300s\n", json);
+        /* An empty payload is the engine's close-window message. */
+        if (pbx_browser_running()) pbx_browser_close();
     }
     free(url);
 }
@@ -267,6 +296,7 @@ static void subscribe(JNIEnv *env, jobject bus, const char *proto, const char *m
 
 void pbx_webview_init(void *handle) {
     if (!handle) return;
+    pbx_browser_attach_engine(handle);
     if (getenv("PBX_WEBVIEW") && strcmp(getenv("PBX_WEBVIEW"), "off") == 0) {
         WL("disabled (PBX_WEBVIEW=off)\n");
         return;

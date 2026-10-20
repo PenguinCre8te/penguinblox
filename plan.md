@@ -419,6 +419,39 @@ use `PT_DYNAMIC`, not sections.
     `StartGameParams` directly). TextBoxes now type live, with a caret and
     password masking, and no longer blur on a typing pause.
 
+**P11 — embedded browser: verification challenge calls back — in progress**
+ 1. The login **verification challenge** ("are you a robot") is a WebView page.
+    P9 handed the URL to the desktop browser, where the challenge *succeeds*
+    but the app never hears about it: the challenge sets session cookies
+    **inside the browser**, and the Android Java layer is what copies them into
+    the engine's `CookieJar` (`NativeSettingsInterface.nativeSetMultipleCookies
+    (url, cookies)`, the only caller is `Lsg/y0;->S0()`). An external browser
+    cannot share its cookie store, so the shell keeps seeing a signed-out
+    session.
+ 2. The platform is now an **in-app browser**: `runtime/browser/main.c`, a
+    GTK4/WebKitGTK 6.0 window that runs as its own process (GTK wants to own a
+    main loop; the loader's is the Wayland/EGL one) and talks to
+    `runtime/loader/browser.c` over a socketpair — `READY`, `NAV <url>`,
+    `COOKIES <url> <list>`, `DONE <url>`, and `NAV`/`CLOSE` back.
+ 3. Cookie flow: every committed navigation reports the `www.roblox.com` and
+    `apis.roblox.com` cookies (WebKit's `get_cookies` includes HttpOnly, so
+    `.ROBLOSECURITY` is there); the loader calls `nativeSetMultipleCookies` on
+    the running engine and persists `.ROBLOSECURITY` to
+    `workspace/data/auth/roblosecurity.txt` for the next boot.
+ 4. `handleWindowClose` is now deferred until the browser window closes (P9 sent
+    it immediately, which navigated the shell away underneath the user), and an
+    engine `closeWindow` message closes our window.
+ 5. `PBX_WEBVIEW=embedded` (default) | `external` (`xdg-open`, P9 behaviour) |
+    `log` | `off`; `PBX_BROWSER_BIN` overrides the helper path. The helper is
+    optional at build time — without GTK4/WebKitGTK dev files CMake skips it and
+    the loader falls back to `xdg-open`.
+ 6. **xdg-open integration**: every other URL the app asks the host to open
+    (`openNativeOverlay`, external fallback, deep links the browser refuses to
+    navigate) goes through `xdg-open`, so desktop defaults are respected.
+ 7. *Accept:* the challenge completes in the PenguinBlox window, the loader
+    logs the pushed cookies, and closing the window makes the shell retry and
+    land signed in.
+
 ## 7. Risks & mitigations
 
 | Risk | Mitigation |

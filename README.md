@@ -34,7 +34,7 @@ copy with neutralised version references is what actually gets loaded.
 | P6 | Lua app bring-up: login + **home page** | done — see *Logging in* |
 | P7 | **Join a game** from the loader (`./pbx join`) | done — see *Joining a game* |
 | P8 | Real desktop window: titlebar, resize, HiDPI scaling | done — see *Window & scaling* |
-| P9 | WebView: page URLs intercepted and opened in the host browser | done — see *Web pages* |
+| P9 | WebView: page URLs open in the embedded in-app browser (xdg-open fallback) | done — see *Web pages* |
 | P10 | Desktop UI: desktop device profile, keyboard/mouse, cursor & scroll tuning | in progress — see *Device profile* |
 
 `./pbx run` boots the engine through the full bring-up sequence: the window
@@ -101,6 +101,7 @@ the APKMirror release page for a fresh key, then from `$PBX_APK_URL`.
    jni/app_bridge.c app-shell Java objects/fields         shims/libmediandk|OpenMAXAL
    jni/join.c       StartGameParams + join trigger
    jni/webview.c    Java side of the WebView message bus
+   browser.c        embedded-browser plumbing (socketpair, cookie push)
    jni/input.c      window events -> engine input natives
    window/wayland.c xdg-shell + xdg-decoration + wl_seat + wl_egl_window
                     + fractional-scale/viewporter   compat_gen (symlinks)
@@ -463,10 +464,23 @@ white overlay over the whole app.
 PenguinBlox plays the Java side (`runtime/loader/jni/webview.c`): the engine
 exports the `Java_com_roblox_protocols_webview_WebViewProtocol_*` natives, so
 the loader calls them to learn the protocol's keys, subscribes with
-`MessageBus.doSubscribeRaw`, and gives each page URL to the host browser with
-`xdg-open`. When the page has been handed off, it publishes
-`handleWindowClose` so the engine takes the (empty) overlay down and the shell
-navigates back to where the link was.
+`MessageBus.doSubscribeRaw`, and shows each page URL in the **embedded
+browser**: `runtime/browser/main.c`, a small GTK4/WebKitGTK window that runs as
+its own process (GTK wants to own a main loop, and the loader's is a
+Wayland/EGL one) and talks to the loader over a socketpair. When the window is
+closed the loader publishes `handleWindowClose`, exactly like the Java
+`WebViewProtocol.v()`, so the engine takes its (empty) overlay down and the
+shell navigates back.
+
+The embedded window is what makes the **login verification challenge** work.
+The challenge runs as a WebView page and sets session cookies inside it, and
+the Android Java layer then hands those cookies to the engine with
+`NativeSettingsInterface.nativeSetMultipleCookies(url, cookies)`. PenguinBlox
+does the same: every committed navigation in the helper reports the
+`www.roblox.com` / `apis.roblox.com` cookies back, the loader pushes them into
+the engine's `CookieJar` at runtime and persists `.ROBLOSECURITY`. An external
+browser cannot do that, which is why completing the challenge there never
+called back into the app.
 
 The one subtlety worth remembering: **the bus is keyed by
 `MessageBus.getMessageId(protocol, method)`, not by the method name.**
@@ -480,19 +494,25 @@ A run that opens the server list looks like this on stderr:
 [webview] protocol=WebView urlKey=url availableKey=available
 [webview] subscribed openWindow -> messageId=WebView.openWindow (conn=…)
 [webview] bus callback: {"url":"https://www.roblox.com/games/servers-section/13058","title":"Servers"}
-[webview] handing https://www.roblox.com/games/servers-section/13058 to the desktop browser (xdg-open)
-[webview] reporting window closed (messageId=WebView.handleWindowClose)
+[webview] opening https://www.roblox.com/games/servers-section/13058 in the embedded browser
+[browser] opened embedded window for https://… (pid 12345)
+[browser] nav https://www.roblox.com/games/servers-section/13058
+[browser] cookies for https://www.roblox.com: 412B
+[browser] pushed 412B of cookies into the engine jar
 ```
 
 | Variable | Meaning |
 |---|---|
-| `PBX_WEBVIEW` | `external` (default, `xdg-open`) \| `log` (record the URL only) \| `off` (no platform at all) |
+| `PBX_WEBVIEW` | `embedded` (default, in-app WebKitGTK) \| `external` (`xdg-open`) \| `log` (record URLs only) \| `off` (no platform at all) |
+| `PBX_BROWSER_BIN` | path to the helper (default: `pbx-browser` next to the loader) |
 | `PBX_WEBVIEW_SELFTEST` | publish a synthetic `openWindow` at boot to prove the subscription key round-trips |
 | `PBX_WEBVIEW_KEEP` | do **not** report the window closed — leaves the engine's blank overlay up (debugging) |
 
-Embedding a real engine (WebKitGTK/CEF) as a Wayland subsurface is the internal
-path and is not implemented; the external-browser path is what the plan asked
-for first.
+The helper is optional at build time: if GTK4/WebKitGTK 6.0 development files
+are missing, CMake skips `pbx-browser` and the loader falls back to `xdg-open`
+(the same behaviour P9 shipped). Everything else that opens a URL — the
+`openNativeOverlay` handler and the external fallback — goes through
+`xdg-open`.
 
 ## Configuration
 

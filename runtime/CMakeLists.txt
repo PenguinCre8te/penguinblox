@@ -141,6 +141,7 @@ add_executable(penguinblox-loader
   loader/jni/input.c
   loader/jni/textinput.c
   loader/jni/webview.c
+  loader/browser.c
   loader/overlay.c
   loader/window/x11.c
   loader/window/wayland.c
@@ -166,3 +167,18 @@ target_link_libraries(penguinblox-loader PRIVATE
   ${WAYLAND_LIBRARIES} ${X11_LIBRARIES} ${FREETYPE_LIBRARIES})
 target_link_directories(penguinblox-loader PRIVATE
   ${WAYLAND_LIBRARY_DIRS} ${X11_LIBRARY_DIRS})
+
+# ---- embedded browser ----
+# The Android client's in-app pages (and the login verification challenge) are
+# WebViews: the Java layer hosts one and shares its cookie jar with the HTTP
+# client. GTK/WebKit want to own a main loop, so this lives in its own process
+# and talks to the loader over a socketpair (see loader/browser.c).
+# Optional: without the dev packages the loader just falls back to xdg-open.
+pkg_check_modules(WEBKIT IMPORTED_TARGET gtk4 webkitgtk-6.0 libsoup-3.0)
+if(WEBKIT_FOUND)
+  add_executable(pbx-browser browser/main.c)
+  target_link_libraries(pbx-browser PRIVATE PkgConfig::WEBKIT)
+  message(STATUS "embedded browser: WebKitGTK ${WEBKIT_webkitgtk-6.0_VERSION}")
+else()
+  message(STATUS "embedded browser: WebKitGTK 6.0 not found (xdg-open fallback only)")
+endif()
