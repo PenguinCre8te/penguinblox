@@ -30,6 +30,9 @@ message(STATUS "JNI include: ${JNI_INCLUDE_DIR}")
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WAYLAND REQUIRED wayland-client wayland-egl)
 pkg_check_modules(X11 REQUIRED x11)
+# FreeType draws the IME text overlay (the engine leaves a focused TextBox's
+# glyphs to the platform, so the loader has to render them).
+pkg_check_modules(FREETYPE REQUIRED freetype2)
 
 # ---- wayland protocol code generation ----
 # xdg-shell (window), xdg-decoration (titlebar), viewporter + fractional-scale
@@ -138,6 +141,7 @@ add_executable(penguinblox-loader
   loader/jni/input.c
   loader/jni/textinput.c
   loader/jni/webview.c
+  loader/overlay.c
   loader/window/x11.c
   loader/window/wayland.c
   loader/window/display.c
@@ -155,9 +159,10 @@ target_include_directories(penguinblox-loader PRIVATE
   ${JNI_INCLUDE_DIR}
   ${JNI_INCLUDE_DIR}/linux
   ${WAYLAND_INCLUDE_DIRS}
-  ${X11_INCLUDE_DIRS})
+  ${X11_INCLUDE_DIRS}
+  ${FREETYPE_INCLUDE_DIRS})
 target_link_libraries(penguinblox-loader PRIVATE
   android dl pthread m
-  ${WAYLAND_LIBRARIES} ${X11_LIBRARIES})
+  ${WAYLAND_LIBRARIES} ${X11_LIBRARIES} ${FREETYPE_LIBRARIES})
 target_link_directories(penguinblox-loader PRIVATE
   ${WAYLAND_LIBRARY_DIRS} ${X11_LIBRARY_DIRS})

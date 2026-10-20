@@ -19,6 +19,9 @@ typedef enum {
     PBXOBJ_THROWABLE,
 } PbxObjKind;
 
+struct PbxFieldId;
+struct PbxFieldVal;
+
 typedef struct PbxObject {
     PbxObjKind kind;
     char *cls;        /* internal slash name; for arrays "[X" style */
@@ -28,8 +31,29 @@ typedef struct PbxObject {
     void *data;       /* PBXOBJ_ARRAY element storage */
     jsize alen;
     char akind;       /* array component: Z B C S I J F D */
+    struct PbxFieldVal *fields;  /* instance fields the engine stored */
     struct PbxObject *next;
 } PbxObject;
+
+/* Instance-field slot. The engine builds Java parameter objects (notably
+ * NativeTextBoxInfo) with NewObject + Set*Field and expects the Java side to
+ * read the values back, so the setters have to actually store. */
+typedef struct PbxFieldVal {
+    struct PbxFieldId *id;
+    union {
+        jboolean z; jbyte b; jchar c; jshort s; jint i;
+        jlong j; jfloat f; jdouble d; jobject l;
+    } v;
+    struct PbxFieldVal *next;
+} PbxFieldVal;
+
+PbxFieldVal *pbx_obj_field(PbxObject *o, struct PbxFieldId *id, int create);
+/* Value lookups by field name (used to read NativeTextBoxInfo). */
+int pbx_obj_field_int(jobject o, const char *name, jint *out);
+int pbx_obj_field_float(jobject o, const char *name, jfloat *out);
+int pbx_obj_field_bool(jobject o, const char *name, jboolean *out);
+int pbx_obj_field_long(jobject o, const char *name, jlong *out);
+jstring pbx_obj_field_string(jobject o, const char *name);
 
 PbxObject *pbx_obj_class_find(const char *cls);      /* create-or-get singleton */
 PbxObject *pbx_obj_new_string(const char *utf8);

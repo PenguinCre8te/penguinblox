@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "anw_contract.h"
+#include "overlay_contract.h"
 
 /* Khronos EGL types (1.5) */
 typedef void *EGLDisplay;
@@ -460,8 +461,302 @@ static void *trace_gl_lookup(const char *name, void *real) {
     return NULL;
 }
 
+/* ---- text overlay ---------------------------------------------------------
+ * The loader plays the platform, so it owns the text of a focused TextBox (the
+ * engine draws none while such a box has focus -- see overlay_contract.h). It
+ * publishes a coverage tile; we composite it into the engine's back buffer here,
+ * after the engine's frame is complete and before the swap, so the text sits on
+ * the field with no extra surface, on Wayland and X11 alike. */
+typedef struct {
+    int ready, failed;
+    unsigned prog, tex, vao;
+    int u_tex, u_color;
+    unsigned long serial;
+    int tex_w, tex_h;
+    void (*use_program)(unsigned);
+    int (*get_uniform_location)(unsigned, const char *);
+    void (*uniform_1i)(int, int);
+    void (*uniform_4f)(int, float, float, float, float);
+    unsigned (*create_shader)(unsigned);
+    void (*shader_source)(unsigned, int, const char *const *, const int *);
+    void (*compile_shader)(unsigned);
+    unsigned (*create_program)(void);
+    void (*attach_shader)(unsigned, unsigned);
+    void (*link_program)(unsigned);
+    void (*gen_textures)(int, unsigned *);
+    void (*bind_texture)(unsigned, unsigned);
+    void (*active_texture)(unsigned);
+    void (*tex_image_2d)(unsigned, int, int, int, int, int, unsigned, unsigned, const void *);
+    void (*tex_parameter_i)(unsigned, unsigned, int);
+    void (*pixel_store_i)(unsigned, int);
+    void (*enable)(unsigned);
+    void (*disable)(unsigned);
+    void (*blend_func)(unsigned, unsigned);
+    void (*viewport)(int, int, int, int);
+    int (*get_attrib_location)(unsigned, const char *);
+    void (*enable_vertex_attrib_array)(unsigned);
+    void (*vertex_attrib_pointer)(unsigned, int, unsigned, unsigned char, int, const void *);
+    void (*draw_arrays)(unsigned, int, int);
+    unsigned (*get_error)(void);
+    void (*gen_vertex_arrays)(int, unsigned *);
+    void (*bind_vertex_array)(unsigned);
+    void (*gen_buffers)(int, unsigned *);
+    void (*bind_buffer)(unsigned, unsigned);
+    void (*buffer_data)(unsigned, long, const void *, unsigned);
+    unsigned vbo;
+    void (*color_mask)(unsigned char, unsigned char, unsigned char, unsigned char);
+    void (*read_pixels)(int, int, int, int, unsigned, unsigned, void *);
+    void (*get_integer_v)(unsigned, int *);
+    void (*get_shader_iv)(unsigned, unsigned, int *);
+    void (*get_program_iv)(unsigned, unsigned, int *);
+    void (*get_shader_log)(unsigned, int, int *, char *);
+    void (*get_program_log)(unsigned, int, int *, char *);
+    int error_slot;
+} OvGl;
+
+static OvGl g_ov;
+
+#define OV_LOAD(field, glname) (*(void **)(&g_ov.field) = p_eglGetProcAddress(glname))
+
+static int ov_init(void) {
+    if (g_ov.ready) return 1;
+    if (g_ov.failed) return 0;
+    if (!p_eglGetProcAddress) { g_ov.failed = 1; return 0; }
+    OV_LOAD(use_program, "glUseProgram");
+    OV_LOAD(get_uniform_location, "glGetUniformLocation");
+    OV_LOAD(uniform_1i, "glUniform1i");
+    OV_LOAD(uniform_4f, "glUniform4f");
+    OV_LOAD(create_shader, "glCreateShader");
+    OV_LOAD(shader_source, "glShaderSource");
+    OV_LOAD(compile_shader, "glCompileShader");
+    OV_LOAD(create_program, "glCreateProgram");
+    OV_LOAD(attach_shader, "glAttachShader");
+    OV_LOAD(link_program, "glLinkProgram");
+    OV_LOAD(gen_textures, "glGenTextures");
+    OV_LOAD(bind_texture, "glBindTexture");
+    OV_LOAD(active_texture, "glActiveTexture");
+    OV_LOAD(tex_image_2d, "glTexImage2D");
+    OV_LOAD(tex_parameter_i, "glTexParameteri");
+    OV_LOAD(pixel_store_i, "glPixelStorei");
+    OV_LOAD(enable, "glEnable");
+    OV_LOAD(disable, "glDisable");
+    OV_LOAD(blend_func, "glBlendFunc");
+    OV_LOAD(viewport, "glViewport");
+    OV_LOAD(get_attrib_location, "glGetAttribLocation");
+    OV_LOAD(enable_vertex_attrib_array, "glEnableVertexAttribArray");
+    OV_LOAD(vertex_attrib_pointer, "glVertexAttribPointer");
+    OV_LOAD(draw_arrays, "glDrawArrays");
+    OV_LOAD(get_error, "glGetError");
+    OV_LOAD(gen_vertex_arrays, "glGenVertexArrays");
+    OV_LOAD(bind_vertex_array, "glBindVertexArray");
+    OV_LOAD(gen_buffers, "glGenBuffers");
+    OV_LOAD(bind_buffer, "glBindBuffer");
+    OV_LOAD(buffer_data, "glBufferData");
+    OV_LOAD(color_mask, "glColorMask");
+    OV_LOAD(read_pixels, "glReadPixels");
+    OV_LOAD(get_integer_v, "glGetIntegerv");
+    OV_LOAD(get_shader_iv, "glGetShaderiv");
+    OV_LOAD(get_program_iv, "glGetProgramiv");
+    OV_LOAD(get_shader_log, "glGetShaderInfoLog");
+    OV_LOAD(get_program_log, "glGetProgramInfoLog");
+    if (!g_ov.create_shader || !g_ov.create_program || !g_ov.draw_arrays ||
+        !g_ov.tex_image_2d || !g_ov.use_program) {
+        if (getenv("PBX_TRACE_OVERLAY"))
+            fprintf(stderr, "[overlay] missing GL: shader=%p program=%p draw=%p "
+                    "teximage=%p useprog=%p viewport=%p\n",
+                    (void *)g_ov.create_shader, (void *)g_ov.create_program,
+                    (void *)g_ov.draw_arrays, (void *)g_ov.tex_image_2d,
+                    (void *)g_ov.use_program, (void *)g_ov.viewport);
+        g_ov.failed = 1;
+        return 0;
+    }
+
+    static const char *vs =
+        "attribute vec2 a_pos;\n"
+        "attribute vec2 a_uv;\n"
+        "varying vec2 v_uv;\n"
+        "void main() { v_uv = a_uv; gl_Position = vec4(a_pos, 0.0, 1.0); }\n";
+    static const char *fs =
+        "precision mediump float;\n"
+        "varying vec2 v_uv;\n"
+        "uniform sampler2D u_tex;\n"
+        "uniform vec4 u_color;\n"
+        "void main() {\n"
+        "  float a = texture2D(u_tex, v_uv).a;\n"
+        "  gl_FragColor = vec4(u_color.rgb, u_color.a * a);\n"
+        "}\n";
+    unsigned v = g_ov.create_shader(0x8B31 /*GL_VERTEX_SHADER*/);
+    unsigned f = g_ov.create_shader(0x8B30 /*GL_FRAGMENT_SHADER*/);
+    g_ov.shader_source(v, 1, &vs, NULL);
+    g_ov.shader_source(f, 1, &fs, NULL);
+    g_ov.compile_shader(v);
+    g_ov.compile_shader(f);
+    if (getenv("PBX_TRACE_OVERLAY")) {
+        char log[512] = {0};
+        int ok = 0, len = 0, okf = 0;
+        if (g_ov.get_shader_iv) {
+            g_ov.get_shader_iv(v, 0x8B81 /*COMPILE_STATUS*/, &ok);
+            g_ov.get_shader_iv(f, 0x8B81, &okf);
+            if (g_ov.get_shader_log) {
+                g_ov.get_shader_log(v, sizeof log - 1, &len, log);
+                if (len && log[0]) fprintf(stderr, "[overlay] vs log: %s\n", log);
+                log[0] = 0; len = 0;
+                g_ov.get_shader_log(f, sizeof log - 1, &len, log);
+                if (len && log[0]) fprintf(stderr, "[overlay] fs log: %s\n", log);
+            }
+        }
+        fprintf(stderr, "[overlay] compile vs=%d fs=%d\n", ok, okf);
+    }
+    g_ov.prog = g_ov.create_program();
+    g_ov.attach_shader(g_ov.prog, v);
+    g_ov.attach_shader(g_ov.prog, f);
+    g_ov.link_program(g_ov.prog);
+    if (getenv("PBX_TRACE_OVERLAY") && g_ov.get_program_iv) {
+        int ok = 0;
+        g_ov.get_program_iv(g_ov.prog, 0x8B82 /*LINK_STATUS*/, &ok);
+        fprintf(stderr, "[overlay] link=%d\n", ok);
+    }
+    g_ov.u_tex = g_ov.get_uniform_location(g_ov.prog, "u_tex");
+    g_ov.u_color = g_ov.get_uniform_location(g_ov.prog, "u_color");
+    g_ov.gen_textures(1, &g_ov.tex);
+    if (g_ov.gen_buffers) g_ov.gen_buffers(1, &g_ov.vbo);
+    if (g_ov.gen_vertex_arrays && g_ov.bind_vertex_array)
+        g_ov.gen_vertex_arrays(1, &g_ov.vao);
+    g_ov.ready = 1;
+    return 1;
+}
+
+static void draw_overlay(EGLDisplay dpy, EGLSurface surf) {
+    static int (*ov_begin)(PbxOverlayBox *);
+    static void (*ov_end)(void);
+    static int looked, dbg;
+    if (!looked) {
+        looked = 1;
+        dbg = getenv("PBX_TRACE_OVERLAY") != NULL;
+        *(void **)(&ov_begin) = dlsym(RTLD_DEFAULT, "pbx_overlay_begin");
+        *(void **)(&ov_end) = dlsym(RTLD_DEFAULT, "pbx_overlay_end");
+        if (dbg)
+            fprintf(stderr, "[overlay] symbols begin=%p end=%p\n",
+                    (void *)ov_begin, (void *)ov_end);
+    }
+    if (!ov_begin || !ov_end) return;
+    PbxOverlayBox box;
+    if (!ov_begin(&box)) { if (dbg) fprintf(stderr, "[overlay] inactive\n"); return; }
+    if (dbg)
+        fprintf(stderr, "[overlay] box %d,%d %dx%d tile %dx%d color=0x%06x serial=%lu\n",
+                box.x, box.y, box.w, box.h, box.tile_w, box.tile_h, box.color,
+                box.serial);
+    if (!ov_init()) {
+        if (dbg) fprintf(stderr, "[overlay] ov_init failed\n");
+        ov_end();
+        return;
+    }
+
+    EGLint W = 0, H = 0;
+    if (!p_eglQuerySurface ||
+        !p_eglQuerySurface(dpy, surf, 0x3057 /*EGL_WIDTH*/, &W) ||
+        !p_eglQuerySurface(dpy, surf, 0x3056 /*EGL_HEIGHT*/, &H) || W <= 0 || H <= 0) {
+        ov_end();
+        return;
+    }
+
+    if (g_ov.serial != box.serial) {
+        g_ov.active_texture(0x84C0 /*GL_TEXTURE0*/);
+        g_ov.bind_texture(0x0DE1 /*GL_TEXTURE_2D*/, g_ov.tex);
+        g_ov.pixel_store_i(0x0CF5 /*GL_UNPACK_ALIGNMENT*/, 1);
+        g_ov.tex_image_2d(0x0DE1, 0, 0x1908 /*GL_RGBA*/, box.tile_w, box.tile_h, 0,
+                          0x1908, 0x1401 /*GL_UNSIGNED_BYTE*/, box.rgba);
+        g_ov.tex_parameter_i(0x0DE1, 0x2801 /*MIN_FILTER*/, 0x2601 /*LINEAR*/);
+        g_ov.tex_parameter_i(0x0DE1, 0x2800 /*MAG_FILTER*/, 0x2601);
+        g_ov.tex_parameter_i(0x0DE1, 0x2802 /*WRAP_S*/, 0x812F /*CLAMP_TO_EDGE*/);
+        g_ov.tex_parameter_i(0x0DE1, 0x2803 /*WRAP_T*/, 0x812F);
+        g_ov.serial = box.serial;
+        g_ov.tex_w = box.tile_w;
+        g_ov.tex_h = box.tile_h;
+    }
+
+    float x0 = 2.f * (float)box.x / (float)W - 1.f;
+    float y0 = 1.f - 2.f * (float)box.y / (float)H;
+    float x1 = 2.f * (float)(box.x + box.w) / (float)W - 1.f;
+    float y1 = 1.f - 2.f * (float)(box.y + box.h) / (float)H;
+    float verts[] = {
+        x0, y0, 0.f, 0.f,  x1, y0, 1.f, 0.f,  x0, y1, 0.f, 1.f,
+        x1, y0, 1.f, 0.f,  x1, y1, 1.f, 1.f,  x0, y1, 0.f, 1.f,
+    };
+
+    g_ov.disable(0x0B71 /*GL_DEPTH_TEST*/);
+    g_ov.disable(0x0C11 /*GL_SCISSOR_TEST*/);
+    g_ov.disable(0x0B44 /*GL_CULL_FACE*/);
+    g_ov.disable(0x0B90 /*GL_STENCIL_TEST*/);
+    g_ov.disable(0x8C89 /*GL_RASTERIZER_DISCARD*/);
+    if (g_ov.color_mask) g_ov.color_mask(1, 1, 1, 1);
+    g_ov.enable(0x0BE2 /*GL_BLEND*/);
+    g_ov.blend_func(0x0302 /*GL_SRC_ALPHA*/, 0x0303 /*GL_ONE_MINUS_SRC_ALPHA*/);
+    g_ov.viewport(0, 0, W, H);
+    g_ov.use_program(g_ov.prog);
+    if (g_ov.vao && g_ov.bind_vertex_array) g_ov.bind_vertex_array(g_ov.vao);
+    g_ov.active_texture(0x84C0);
+    g_ov.bind_texture(0x0DE1, g_ov.tex);
+    if (g_ov.u_tex >= 0) g_ov.uniform_1i(g_ov.u_tex, 0);
+    if (g_ov.uniform_4f) {
+        float r = ((box.color >> 16) & 0xff) / 255.f;
+        float g = ((box.color >> 8) & 0xff) / 255.f;
+        float b = (box.color & 0xff) / 255.f;
+        g_ov.uniform_4f(g_ov.u_color, r, g, b, 1.f);
+    }
+    int a_pos = g_ov.get_attrib_location(g_ov.prog, "a_pos");
+    int a_uv = g_ov.get_attrib_location(g_ov.prog, "a_uv");
+    /* A VBO keeps this valid on GLES 3 core, where client-side vertex arrays
+     * are not guaranteed (the engine runs on a 3.2 context here). */
+    if (g_ov.vbo && g_ov.bind_buffer && g_ov.buffer_data) {
+        g_ov.bind_buffer(0x8892 /*GL_ARRAY_BUFFER*/, g_ov.vbo);
+        g_ov.buffer_data(0x8892, (long)sizeof verts, verts, 0x88E8 /*DYNAMIC_DRAW*/);
+    }
+    if (dbg && g_ov.error_slot < 3)
+        fprintf(stderr, "[overlay] locations pos=%d uv=%d tex=%d color=%d "
+                "err=0x%x\n", a_pos, a_uv, g_ov.u_tex, g_ov.u_color,
+                g_ov.get_error ? (int)g_ov.get_error() : 0);
+    if (a_pos >= 0) {
+        g_ov.enable_vertex_attrib_array(a_pos);
+        g_ov.vertex_attrib_pointer(a_pos, 2, 0x1406 /*GL_FLOAT*/, 0, 16, NULL);
+    }
+    if (a_uv >= 0) {
+        g_ov.enable_vertex_attrib_array(a_uv);
+        g_ov.vertex_attrib_pointer(a_uv, 2, 0x1406, 0, 16, (const void *)(2 * sizeof(float)));
+    }
+    g_ov.draw_arrays(0x0004 /*GL_TRIANGLES*/, 0, 6);
+    if (dbg && g_ov.error_slot < 3)
+        fprintf(stderr, "[overlay] post-draw err=0x%x\n",
+                g_ov.get_error ? (int)g_ov.get_error() : 0);
+    if (dbg) {
+        int err = g_ov.get_error ? (int)g_ov.get_error() : 0;
+        if (g_ov.error_slot < 3 && g_ov.read_pixels) {
+            unsigned char px[4] = {0, 0, 0, 0};
+            int fbo = -1, vp[4] = {0};
+            if (g_ov.get_integer_v) {
+                g_ov.get_integer_v(0x8CA6, &fbo);
+                g_ov.get_integer_v(0x0BA2, vp);
+            }
+            float fx = (float)(box.x + box.w / 2);
+            float fy = (float)H - (float)(box.y + box.h / 2);
+            g_ov.read_pixels((int)fx, (int)fy, 1, 1, 0x1908 /*RGBA*/,
+                             0x1401 /*UBYTE*/, px);
+            fprintf(stderr, "[overlay] probe at %d,%d fbo=%d vp=%d,%d,%d,%d -> "
+                    "%02x%02x%02x%02x\n", (int)fx, (int)fy, fbo, vp[0], vp[1],
+                    vp[2], vp[3], px[0], px[1], px[2], px[3]);
+        }
+        if (g_ov.error_slot < 3) {
+            g_ov.error_slot++;
+            fprintf(stderr, "[overlay] drew at %dx%d err=0x%x vao=%u tex=%u\n",
+                    W, H, err, g_ov.vao, g_ov.tex);
+        }
+    }
+    ov_end();
+}
+
 EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
     unsigned long n = ++pbx_egl_swap_count;
+    draw_overlay(dpy, surf);
     maybe_dump_frame(dpy, surf);
     trace_gl_summary();
     EGLBoolean r = p_eglSwapBuffers ? p_eglSwapBuffers(dpy, surf) : 0;

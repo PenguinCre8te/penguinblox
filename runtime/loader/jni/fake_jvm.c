@@ -223,6 +223,62 @@ static jobject pbx_AllocObject(JNIEnv *e, jclass cls) {
     return (jobject)pbx_obj_new(c ? c->cls : "java/lang/Object");
 }
 
+/* Some engine -> Java model objects (NativeTextBoxInfo) are built with a
+ * positional constructor and read back by Java, so the constructor values have
+ * to land in the object's field store like setter calls would. Table-driven:
+ * the layout is the class's field declaration order, which is also the ctor
+ * parameter order for these generated model classes. */
+typedef struct {
+    const char *cls, *sig;
+    const char *names[24];
+} CtorLayout;
+
+/* Constructor order, read off the class's <init> bytecode (the dex field list
+ * is alphabetical, so it cannot be used for this). */
+#define TBINFO_FIELDS \
+    "x", "y", "width", "height", "fontSize", "multiline", \
+    "xAlignment", "yAlignment", "textColor", "font", "textInputType", \
+    "returnKeyType", "manualFocusRelease", "textWrapped", "editable"
+
+static const CtorLayout g_ctor_layouts[] = {
+    { "com/roblox/engine/jni/model/NativeTextBoxInfo",
+      "(FFFFFZIIIIIIZZZ)V", { TBINFO_FIELDS } },
+    { "com/roblox/engine/jni/model/NativeTextBoxInfo",
+      "(FFFFFZIIIIIIZZZFFFF)V",
+      { TBINFO_FIELDS, "paddingBottom", "paddingLeft", "paddingRight", "paddingTop" } },
+};
+
+static void capture_ctor(jobject obj, PbxMethodId *m, const jvalue *a) {
+    PbxObject *o = pbx_obj_as(obj);
+    if (!o || !m || !m->cls || !m->sig) return;
+    if (!m->name || strcmp(m->name, "<init>") != 0) return;
+    for (size_t k = 0; k < sizeof g_ctor_layouts / sizeof g_ctor_layouts[0]; k++) {
+        const CtorLayout *L = &g_ctor_layouts[k];
+        if (strcmp(L->cls, m->cls) || strcmp(L->sig, m->sig)) continue;
+        for (int i = 0; i < m->n_args && i < 24; i++) {
+            const char *name = L->names[i];
+            if (!name) break;
+            char sig[2] = { m->arg_types[i], 0 };
+            if (!sig[0] || sig[0] == 'L' || sig[0] == '[') break;
+            PbxFieldVal *v = pbx_obj_field(o, pbx_field_get(m->cls, name, sig, 0), 1);
+            if (!v) continue;
+            switch (sig[0]) {
+            case 'Z': v->v.z = a[i].z; break;
+            case 'B': v->v.b = a[i].b; break;
+            case 'C': v->v.c = a[i].c; break;
+            case 'S': v->v.s = a[i].s; break;
+            case 'I': v->v.i = a[i].i; break;
+            case 'J': v->v.j = a[i].j; break;
+            case 'F': v->v.f = a[i].f; break;
+            case 'D': v->v.d = a[i].d; break;
+            }
+        }
+        if (getenv("PBX_TRACE_FIELDS"))
+            fprintf(stderr, "[jni] ctor %s %s -> %d fields\n", m->cls, m->sig, m->n_args);
+        return;
+    }
+}
+
 static jobject pbx_NewObject(JNIEnv *e, jclass cls, jmethodID mid, ...) {
     jobject obj = pbx_AllocObject(e, cls);
     PbxMethodId *m = (PbxMethodId *)mid;
@@ -233,6 +289,7 @@ static jobject pbx_NewObject(JNIEnv *e, jclass cls, jmethodID mid, ...) {
         fill_args(m, ap, a);
         va_end(ap);
         RVal r;
+        capture_ctor(obj, m, a);
         dispatch(e, obj, m, a, &r);
     }
     return obj;
@@ -245,6 +302,7 @@ static jobject pbx_NewObjectV(JNIEnv *e, jclass cls, jmethodID mid, va_list vl) 
     if (m) {
         fill_args(m, vl, a);
         RVal r;
+        capture_ctor(obj, m, a);
         dispatch(e, obj, m, a, &r);
     }
     return obj;
@@ -255,6 +313,7 @@ static jobject pbx_NewObjectA(JNIEnv *e, jclass cls, jmethodID mid, const jvalue
     PbxMethodId *m = (PbxMethodId *)mid;
     if (m) {
         RVal r;
+        capture_ctor(obj, m, a);
         dispatch(e, obj, m, a, &r);
     }
     return obj;
@@ -293,8 +352,10 @@ static jfieldID pbx_GetStaticFieldID(JNIEnv *e, jclass cls, const char *name,
     return (jfieldID)pbx_field_get(c ? c->cls : "?", name, sig, 1);
 }
 
-/* ---- field getters/setters: instance fields are served from a small
- * name-keyed table (Java param objects) and otherwise default to zero ---- */
+/* ---- field getters/setters: instance fields live on the object (the engine
+ * fills Java param objects such as NativeTextBoxInfo with setters and the Java
+ * side reads them back); the tables below still serve the objects the loader
+ * itself hands to the engine. ---- */
 static void log_field_read(const PbxFieldId *f) {
     if (f && !f->logged) {
         PbxFieldId *m = (PbxFieldId *)f;
@@ -303,40 +364,133 @@ static void log_field_read(const PbxFieldId *f) {
     }
 }
 
-#define PBX_SETTER(T, Name) \
+PbxFieldVal *pbx_obj_field(PbxObject *o, PbxFieldId *id, int create) {
+    if (!o || !id) return NULL;
+    for (PbxFieldVal *v = o->fields; v; v = v->next)
+        if (v->id == id) return v;
+    if (!create) return NULL;
+    PbxFieldVal *v = calloc(1, sizeof *v);
+    if (!v) return NULL;
+    v->id = id;
+    v->next = o->fields;
+    o->fields = v;
+    if (getenv("PBX_TRACE_FIELDS"))
+        fprintf(stderr, "[jni] field %s.%s created\n", id->cls, id->name);
+    return v;
+}
+
+static const char *field_base(const char *n) {
+    /* Kotlin generates `getX()`/`isX()`; the engine's field names are the
+     * property names. Compare on the bare name. */
+    return n ? n : "";
+}
+
+static PbxFieldVal *field_by_name(PbxObject *o, const char *name) {
+    if (!o || !name) return NULL;
+    const char *want = field_base(name);
+    for (PbxFieldVal *v = o->fields; v; v = v->next)
+        if (v->id && v->id->name && strcmp(v->id->name, want) == 0)
+            return v;
+    return NULL;
+}
+
+int pbx_obj_field_int(jobject o, const char *name, jint *out) {
+    PbxFieldVal *v = field_by_name(pbx_obj_as(o), name);
+    if (!v) return 0;
+    if (out) *out = v->v.i;
+    return 1;
+}
+
+int pbx_obj_field_float(jobject o, const char *name, jfloat *out) {
+    PbxFieldVal *v = field_by_name(pbx_obj_as(o), name);
+    if (!v) return 0;
+    if (out) *out = v->v.f;
+    return 1;
+}
+
+int pbx_obj_field_bool(jobject o, const char *name, jboolean *out) {
+    PbxFieldVal *v = field_by_name(pbx_obj_as(o), name);
+    if (!v) return 0;
+    if (out) *out = v->v.z;
+    return 1;
+}
+
+int pbx_obj_field_long(jobject o, const char *name, jlong *out) {
+    PbxFieldVal *v = field_by_name(pbx_obj_as(o), name);
+    if (!v) return 0;
+    if (out) *out = v->v.j;
+    return 1;
+}
+
+jstring pbx_obj_field_string(jobject o, const char *name) {
+    PbxFieldVal *v = field_by_name(pbx_obj_as(o), name);
+    return (v && v->id->sig && v->id->sig[0] == 'L') ? (jstring)v->v.l : NULL;
+}
+
+static void trace_field_set(PbxFieldId *f, const char *what) {
+    if (!f || f->logged) return;
+    f->logged = 1;
+    if (getenv("PBX_TRACE_FIELDS"))
+        fprintf(stderr, "[jni] Set%sField %s.%s %s\n", what, f->cls, f->name, f->sig);
+}
+
+#define PBX_SETTER(T, Name, Member) \
 static void pbx_Set##Name##Field(JNIEnv *e, jobject o, jfieldID f, T v) { \
-    (void)e; (void)o; (void)f; (void)v; }
-PBX_SETTER(jboolean, Boolean)
-PBX_SETTER(jbyte, Byte)
-PBX_SETTER(jchar, Char)
-PBX_SETTER(jshort, Short)
-PBX_SETTER(jint, Int)
-PBX_SETTER(jlong, Long)
-PBX_SETTER(jfloat, Float)
-PBX_SETTER(jdouble, Double)
-PBX_SETTER(jobject, Object)
+    (void)e; \
+    PbxFieldId *fid = (PbxFieldId *)f; \
+    PbxFieldVal *fv = pbx_obj_field(pbx_obj_as(o), fid, 1); \
+    if (fv) fv->v.Member = v; \
+    trace_field_set(fid, #Name); \
+}
+PBX_SETTER(jboolean, Boolean, z)
+PBX_SETTER(jbyte, Byte, b)
+PBX_SETTER(jchar, Char, c)
+PBX_SETTER(jshort, Short, s)
+PBX_SETTER(jint, Int, i)
+PBX_SETTER(jlong, Long, j)
+PBX_SETTER(jfloat, Float, f)
+PBX_SETTER(jdouble, Double, d)
 #undef PBX_SETTER
 
-#define PBX_GETZERO(T, Name) \
+static void pbx_SetObjectField(JNIEnv *e, jobject o, jfieldID f, jobject v) {
+    (void)e;
+    PbxFieldId *fid = (PbxFieldId *)f;
+    PbxFieldVal *fv = pbx_obj_field(pbx_obj_as(o), fid, 1);
+    if (fv) fv->v.l = v;
+    trace_field_set(fid, "Object");
+}
+
+/* Stored first: the engine fills Java param objects (NativeTextBoxInfo) with
+ * setters before passing them to Java, and the Java side reads them back. */
+static PbxFieldVal *stored(jobject o, jfieldID f) {
+    return pbx_obj_field(pbx_obj_as(o), (PbxFieldId *)f, 0);
+}
+
+#define PBX_GETZERO(T, Name, Member) \
 static T pbx_Get##Name##Field(JNIEnv *e, jobject o, jfieldID f) { \
-    (void)e; (void)o; log_field_read((PbxFieldId *)f); return (T)0; }
-PBX_GETZERO(jbyte, Byte)
-PBX_GETZERO(jchar, Char)
-PBX_GETZERO(jshort, Short)
-PBX_GETZERO(jdouble, Double)
+    (void)e; PbxFieldVal *fv = stored(o, f); if (fv) return fv->v.Member; \
+    log_field_read((PbxFieldId *)f); return (T)0; }
+PBX_GETZERO(jbyte, Byte, b)
+PBX_GETZERO(jchar, Char, c)
+PBX_GETZERO(jshort, Short, s)
+PBX_GETZERO(jdouble, Double, d)
 #undef PBX_GETZERO
 
 static jlong pbx_GetLongField(JNIEnv *e, jobject o, jfieldID f) {
-    (void)e; (void)o;
+    (void)e;
     jlong v;
+    PbxFieldVal *fv = stored(o, f);
+    if (fv) return fv->v.j;
     if (pbx_join_field_long((PbxFieldId *)f, &v)) return v;
     log_field_read((PbxFieldId *)f);
     return 0;
 }
 
 static jboolean pbx_GetBooleanField(JNIEnv *e, jobject o, jfieldID f) {
-    (void)e; (void)o;
+    (void)e;
     jboolean v;
+    PbxFieldVal *fv = stored(o, f);
+    if (fv) return fv->v.z;
     if (pbx_join_field_bool((PbxFieldId *)f, &v)) return v;
     if (pbx_known_field_bool((PbxFieldId *)f, &v)) return v;
     log_field_read((PbxFieldId *)f);
@@ -344,8 +498,10 @@ static jboolean pbx_GetBooleanField(JNIEnv *e, jobject o, jfieldID f) {
 }
 
 static jint pbx_GetIntField(JNIEnv *e, jobject o, jfieldID f) {
-    (void)e; (void)o;
+    (void)e;
     jint v;
+    PbxFieldVal *fv = stored(o, f);
+    if (fv) return fv->v.i;
     if (pbx_join_field_int((PbxFieldId *)f, &v)) return v;
     if (pbx_known_field_int((PbxFieldId *)f, &v)) return v;
     log_field_read((PbxFieldId *)f);
@@ -353,15 +509,18 @@ static jint pbx_GetIntField(JNIEnv *e, jobject o, jfieldID f) {
 }
 
 static jfloat pbx_GetFloatField(JNIEnv *e, jobject o, jfieldID f) {
-    (void)e; (void)o;
+    (void)e;
     jfloat v;
+    PbxFieldVal *fv = stored(o, f);
+    if (fv) return fv->v.f;
     if (pbx_known_field_float((PbxFieldId *)f, &v)) return v;
     log_field_read((PbxFieldId *)f);
     return 0.0f;
 }
 
 static jobject pbx_GetObjectField(JNIEnv *e, jobject o, jfieldID f) {
-    (void)o;
+    PbxFieldVal *fv = stored(o, f);
+    if (fv) return fv->v.l;
     jobject v;
     if (pbx_join_field_obj(e, (PbxFieldId *)f, &v)) return v;
     v = pbx_known_field_obj(e, (PbxFieldId *)f);

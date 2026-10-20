@@ -225,18 +225,31 @@ soft keyboard, pushing edits back with
 the Java half of that contract (`runtime/loader/jni/textinput.c`): it keeps the
 focused box's text, runs host keys through a small US-layout editor (shift,
 caps, backspace, enter, UTF-8 aware) and syncs the result into the engine.
-`nativePassText`'s commit path is what makes the engine paint the value, and it
-also ends the IME session — so the loader commits once typing pauses (1.5 s)
-rather than per keystroke, which otherwise blurs the field after every letter.
-`PBX_TRACE_TEXT=1` logs focus, buffer, pushes and commits;
-`PBX_TEXT_COMMIT_MS` sets the pause before the paint commit (default 1500);
-`PBX_TEXT_IME=0` disables the shim and leaves keys to the engine.
+The engine paints **no glyphs** in a focused box: that is the platform's job
+(on Android the `RbxKeyboard` `EditText` sits over the field; the desktop
+launchers use a native overlay too), and the engine only keeps the value. So the
+loader has to supply the overlay as well:
 
-That the engine paints nothing in the box while it is focused is *by design*:
-on Android (and in the desktop launcher) the platform draws the text in its own
-overlay over the field, and the engine only keeps the value. The loader has no
-such overlay yet, which is why typed text becomes visible at the commit (when
-the box is released) rather than per keystroke.
+* `runtime/loader/overlay.c` shapes the IME buffer with FreeType (the APK's
+  `content/fonts/Roboto-Regular.ttf`) into an RGBA tile, using the geometry and
+  style the engine passes in `NativeTextBoxInfo` — `x/y/width/height/fontSize`
+  are logical window units, `textColor` is `0xAARRGGBB`, and `textInputType 5`
+  (Password) is masked with bullets. Long values scroll to keep the caret in
+  view, and the caret is drawn as part of the tile.
+* `runtime/shims/libEGL/eglwrap.c` composites that tile into the engine's back
+  buffer just before `eglSwapBuffers`, so it works on Wayland and X11 with no
+  extra surface and always lands on top of the engine's frame.
+
+The tile is re-rendered whenever the text, caret or geometry changes, so typed
+text now appears per keystroke. Because the overlay owns the painting,
+`nativePassText(commit=true)` is no longer needed: that call ends the IME
+session (the field blurs), and it used to run on a typing pause. The loader now
+never commits unless asked to, which is also what fixes the field losing focus
+while typing.
+
+`PBX_TRACE_TEXT=1` logs focus, buffer, pushes and tiles; `PBX_TEXT_COMMIT_MS`
+re-enables the idle paint-commit (milliseconds, default off); `PBX_TEXT_IME=0`
+disables the shim and leaves keys to the engine.
 
 ## Window & scaling
 
@@ -551,7 +564,9 @@ Diagnostics and test harnesses:
 | Variable | Meaning |
 |---|---|
 | `PBX_TRACE_INPUT` | log input translation + engine input-context gate |
-| `PBX_TRACE_TEXT` | log TextBox focus, text buffer, commits (`showKeyboard`/`hideKeyboard`) |
+| `PBX_TRACE_TEXT` | log TextBox focus, text buffer, overlay tiles (`showKeyboard`/`hideKeyboard`) |
+| `PBX_TRACE_OVERLAY` | log the EGL overlay composite (rect, tile, GL error) |
+| `PBX_TEXT_COMMIT_MS` | idle paint-commit in ms (default off; it also blurs the field) |
 | `PBX_TRACE_EGL` | log every EGL call (switch creation, buffer sizes, …) |
 | `PBX_TRACE_GL` | log GL entry points resolved through `eglGetProcAddress` |
 | `PBX_TRACE_DNS` / `PBX_TRACE_THREADS` / `PBX_TRACE_LOOPER` / `PBX_TRACE_JNI` | resolver, pthread, `ALooper` and JNI call tracing |

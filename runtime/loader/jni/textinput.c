@@ -31,6 +31,7 @@
 #include <dlfcn.h>
 
 #include "fake_jvm.h"
+#include "overlay.h"
 
 typedef void (*fn_pass_text)(JNIEnv *, jclass, jlong, jstring, jboolean, jint);
 typedef void (*fn_sync_text)(JNIEnv *, jclass, jstring, jint);
@@ -54,7 +55,16 @@ static struct {
     fn_return_pressed return_pressed;
     int ime_off;        /* PBX_TEXT_IME=0: leave text boxes to the engine */
     double commit_delay;/* seconds of idle before the paint commit */
+    PbxOverlayStyle ov; /* where/how to draw the focused field's text */
+    int secure;         /* password field: mask with bullets */
 } t;
+
+/* The engine paints no glyphs in a focused TextBox (the platform overlay owns
+ * them, see overlay.h), so publish our own tile after every change. */
+static void overlay_publish(void) {
+    if (!t.active) { pbx_overlay_clear(); return; }
+    pbx_overlay_update(&t.ov, t.text ? t.text : "", (int)t.cursor, t.secure);
+}
 
 /* ---- scancode -> character (US layout) ---------------------------------- */
 
@@ -167,6 +177,37 @@ static void tb_backspace(void) {
     t.cursor = start;
 }
 
+/* Dump the NativeTextBoxInfo the engine hands Java: it carries the field's
+ * rect, colours and font size, which is what an Android EditText overlay (and
+ * therefore our own overlay) positions itself with. */
+static void dbg_info(jobject info) {
+    PbxObject *o = pbx_obj_as(info);
+    if (!o) { fprintf(stderr, "[text] info: not ours\n"); return; }
+    for (PbxFieldVal *v = o->fields; v; v = v->next) {
+        PbxFieldId *f = v->id;
+        fprintf(stderr, "[text] info %s:", f->name);
+        switch (f->sig[0]) {
+        case 'Z': fprintf(stderr, " %d", v->v.z); break;
+        case 'B': fprintf(stderr, " %d", v->v.b); break;
+        case 'C': fprintf(stderr, " %d", v->v.c); break;
+        case 'S': fprintf(stderr, " %d", v->v.s); break;
+        case 'I': fprintf(stderr, " %d", v->v.i); break;
+        case 'J': fprintf(stderr, " %lld", (long long)v->v.j); break;
+        case 'F': fprintf(stderr, " %.3f", v->v.f); break;
+        case 'D': fprintf(stderr, " %.3f", v->v.d); break;
+        case 'L': {
+            const char *cn = pbx_obj_classname((jobject)v->v.l);
+            fprintf(stderr, " %s@%p", cn ? cn : "NULL", (void *)v->v.l);
+            if (cn && !strcmp(cn, "java/lang/String"))
+                fprintf(stderr, " \"%s\"", pbx_jstring_dup((jstring)v->v.l));
+            break;
+        }
+        default: fprintf(stderr, " ?%s", f->sig); break;
+        }
+        fprintf(stderr, "\n");
+    }
+}
+
 /* Diagnostic: the engine's TextBox focus slot (ctx+2472) is what
  * syncTextboxTextAndCursorPosition2 checks before touching the text. */
 static void dbg_focus(const char *tag) {
@@ -185,7 +226,9 @@ static void tb_push(void) {
     jstring s = (jstring)pbx_obj_new_string(t.text);
     if (t.sync_text)
         t.sync_text(t.env, t.gl_cls, s, (jint)t.cursor);
-    commit_at = mono_now() + t.commit_delay;   /* paint once typing pauses */
+    overlay_publish();
+    if (t.commit_delay > 0)
+        commit_at = mono_now() + t.commit_delay;   /* opt-in engine paint */
     if (t.trace) {
         fprintf(stderr, "[text] id=%lld \"%s\" cursor=%zu\n",
                 (long long)t.id, t.text, t.cursor);
@@ -219,10 +262,39 @@ void pbx_textinput_show(JNIEnv *env, jobject self, const jvalue *a) {
     tb_set(text ? text : "");
     free(text);
     pending_push = (t.text && t.text[0]) ? 1 : 0;
+
+    /* NativeTextBoxInfo: rect and style for the overlay. textInputType 5 is
+     * Enum.TextInputType.Password, so mask it the way the platform EditText
+     * would. */
+    jobject info = a[3].l;
+    float fx = 0, fy = 0, fw = 0, fh = 0, fsz = 0;
+    jint color = 0xFFFFFFFF, ttype = 0;
+    int have_rect = pbx_obj_field_float(info, "x", &fx) &&
+                    pbx_obj_field_float(info, "y", &fy) &&
+                    pbx_obj_field_float(info, "width", &fw) &&
+                    pbx_obj_field_float(info, "height", &fh);
+    pbx_obj_field_float(info, "fontSize", &fsz);
+    pbx_obj_field_int(info, "textColor", &color);
+    pbx_obj_field_int(info, "textInputType", &ttype);
+    memset(&t.ov, 0, sizeof t.ov);
+    t.ov.active = have_rect && fw > 0 && fh > 0;
+    t.ov.x = fx;
+    t.ov.y = fy;
+    t.ov.w = fw;
+    t.ov.h = fh;
+    t.ov.font = fsz > 0 ? fsz : 16;
+    t.ov.color = (unsigned)color;
+    t.secure = (ttype == 5);        /* Password (6 = PasswordShown) */
+    if (t.trace)
+        fprintf(stderr, "[text] field rect %.0f,%.0f %.0fx%.0f font=%.0f type=%d "
+                        "color=0x%08x overlay=%d\n", fx, fy, fw, fh, t.ov.font,
+                (int)ttype, (unsigned)color, t.ov.active);
+    overlay_publish();
     if (t.trace) {
         fprintf(stderr, "[text] showKeyboard id=%lld multiline=%d text=\"%s\"\n",
                 (long long)t.id, t.multiline, t.text ? t.text : "");
         dbg_focus("showKeyboard");
+        dbg_info(a[3].l);
     }
 }
 
@@ -232,6 +304,7 @@ void pbx_textinput_hide(JNIEnv *env, jobject self, const jvalue *a) {
         fprintf(stderr, "[text] hideKeyboard id=%lld\n", (long long)t.id);
     t.active = 0;
     t.id = 0;
+    pbx_overlay_clear();
 }
 
 int pbx_textinput_active(void) {
@@ -323,7 +396,11 @@ void pbx_textinput_attach(void *handle) {
         const char *io = getenv("PBX_TEXT_IME");
         if (io && *io) t.ime_off = atoi(io) == 0;
     }
-    t.commit_delay = 1.5;
+    /* nativePassText(commit=true) used to be the only way to make the engine
+     * paint the value, but it also ends the IME session (the field blurs). The
+     * overlay draws the text now, so the commit is off by default; set
+     * PBX_TEXT_COMMIT_MS to bring back the idle-commit behaviour. */
+    t.commit_delay = 0.0;
     {
         const char *cd = getenv("PBX_TEXT_COMMIT_MS");
         if (cd && *cd) t.commit_delay = atof(cd) / 1000.0;
