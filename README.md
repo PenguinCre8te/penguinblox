@@ -64,6 +64,7 @@ or directly:
 
 ```sh
 ./pbx all                  # the whole pipeline, no launch
+./pbx login                # store a .ROBLOSECURITY session (see Logging in)
 ./pbx run                  # launch (home page)
 ./pbx run --size 1920x1080 # extra args go to the loader
 ./pbx join 1818            # boot straight into a place (no UI clicking)
@@ -327,6 +328,48 @@ kilobytes instead of a single 5-byte record header.
 
 ## Logging in (session cookie)
 
+### One command (recommended)
+
+```sh
+./pbx login                     # paste the value when asked
+./pbx login '_|WARNING:-DO-NOT-SHARE-THIS...|_...'
+./pbx login --file cookies.json # or a browser cookie export
+xclip -o | ./pbx login          # or from the clipboard on stdin
+```
+
+`./pbx login` normalises whatever you give it (a bare value, a
+`.ROBLOSECURITY=...` header, a full `Cookie:` line, an EditThisCookie /
+Cookie-Editor JSON export, or a Netscape `cookies.txt`), checks it against
+`users.roblox.com/v1/users/authenticated` — the exact endpoint the app uses to
+decide whether to show its login page — and writes it to
+`workspace/data/auth/roblosecurity.txt` (mode `0600`). The verified account
+id/name are kept next to it in `workspace/data/auth/account.json`, so
+`./pbx run` reports the right user to the engine without extra variables:
+
+```sh
+$ ./pbx login --file cookies.json
+login: session saved to workspace/data/auth/roblosecurity.txt (1178 B)
+login: signed in as penguin (@babftpenguin, id 7406854450)
+login: `./pbx run` will boot the app as @babftpenguin
+```
+
+A `401` is refused (a dead token only produces the grey login screen), while a
+network failure only warns and still saves the value, so it can be imported
+offline (`--no-verify` skips the check entirely). `./pbx logout` forgets the
+stored session; `./pbx status` shows whether one is present and for whom.
+
+`login` also mirrors the verified account into the app shell's own state
+(`workspace/data/files/appData/LocalStorage/appStorage.json`: `UserId`,
+`Username`, `DisplayName`, `Membership`, `CredentialValue` and the
+`PreviousAccountsList` entry). That file — not the cookie — is what the account
+picker reads to decide whether a row is "Signed out"; with only the cookie
+pushed the shell shows the picker with "Signed out" forever and never routes to
+Home. The mirror is re-applied on every `run`/`join`, so a reset or an in-app
+sign-out does not strand the next boot; `./pbx logout` clears it again (and
+leaves the usual sign-out timestamp on the account entry).
+
+### What the loader does with it
+
 The engine's authenticated endpoints read their session out of its `CookieJar`,
 and that jar is normally filled by the Java shell, not by the engine itself. On a
 device `Lsg/y0;->S0()` pushes the WebView's cookies in with
@@ -354,7 +397,8 @@ the jar is populated before the app shell's first request:
 | `PBX_COOKIE_URL` | engine argument 1 (default `https://www.roblox.com`) |
 | `PBX_COOKIE_PROBE` | URL passed to `nativeGetCookiesForDomain` for the boot-time readback (default the app-launch-info URL) |
 | `PBX_BROWSER_TRACKER_ID` | numeric id injected as the `RBXEventTrackerV2` cookie (set automatically by `./pbx`, see below) |
-| `PBX_USER_ID` / `PBX_USERNAME` | what the fake Java layer reports from `NativeUserJavaInterface`/`SessionReporterJavaInterface` (defaults `1`/`PenguinBlox`); should match the account inside the cookie |
+| `PBX_USER_ID` / `PBX_USERNAME` | what the fake Java layer reports from `NativeUserJavaInterface`/`SessionReporterJavaInterface` (defaults `1`/`PenguinBlox`); should match the account inside the cookie. `./pbx login` fills both from the verified account, so they are only needed for an unusual setup |
+| `PBX_DISPLAY_NAME` | display name reported by `NativeUserJavaInterface.getDisplayName`; `./pbx login` sets it from the account's `displayName` (falls back to `PBX_USERNAME`) |
 
 A second cookie matters for the *unauthenticated* plumbing of authenticated
 requests: the engine copies a **browser tracker id** (normally the web
@@ -367,11 +411,14 @@ rejects requests without it (`400 Request Context BrowserTrackerID is missing`).
 `RBXEventTrackerV2=browserid=<id>` alongside the session.
 
 ```sh
-mkdir -p workspace/data/auth && chmod 700 workspace/data/auth
-# paste the .ROBLOSECURITY value into the file, then:
+./pbx login                                # writes the file below for you
 ./pbx run                                  # found automatically
 PBX_COOKIE_FILE=/elsewhere/session.txt ./pbx run   # or point at another file
 ```
+
+Without the helper, the file is
+`workspace/data/auth/roblosecurity.txt` (bare value, or a full `k=v; k2=v2`
+list) and the `PBX_COOKIE_FILE` / `PBX_ROBLOSECURITY` variables work too.
 
 Boot prints a readback so a mismatched injection is obvious without reading the
 cookie value back out:

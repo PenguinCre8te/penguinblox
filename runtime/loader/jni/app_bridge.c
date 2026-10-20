@@ -127,6 +127,12 @@ static jobject impl_deviceStaticParams(JNIEnv *e, jobject self, const jvalue *a)
 
 static jlong impl_userId(JNIEnv *e, jobject self, const jvalue *a) {
     (void)e; (void)self; (void)a;
+    const char *v = getenv("PBX_USER_ID");
+    if (v && *v) {
+        char *end = NULL;
+        long long id = strtoll(v, &end, 10);
+        if (end && *end == 0) return (jlong)id;
+    }
     return 1;
 }
 
@@ -137,7 +143,15 @@ static jint impl_membership(JNIEnv *e, jobject self, const jvalue *a) {
 
 static jobject impl_username(JNIEnv *e, jobject self, const jvalue *a) {
     (void)e; (void)self; (void)a;
-    return mkstr("PenguinBlox");
+    const char *v = getenv("PBX_USERNAME");
+    return mkstr(v && *v ? v : "PenguinBlox");
+}
+
+static jobject impl_displayName(JNIEnv *e, jobject self, const jvalue *a) {
+    (void)e; (void)self; (void)a;
+    const char *v = getenv("PBX_DISPLAY_NAME");
+    if (!v || !*v) v = getenv("PBX_USERNAME");
+    return mkstr(v && *v ? v : "PenguinBlox");
 }
 
 static jobject impl_theme(JNIEnv *e, jobject self, const jvalue *a) {
@@ -296,7 +310,7 @@ static const PbxJniImpl k_impls[] = {
     P1("com/roblox/engine/jni/user/NativeUserJavaInterface", "getUsername",
        "()Ljava/lang/String;", PBXRET_OBJ, impl_username),
     P1("com/roblox/engine/jni/user/NativeUserJavaInterface", "getDisplayName",
-       "()Ljava/lang/String;", PBXRET_OBJ, impl_username),
+       "()Ljava/lang/String;", PBXRET_OBJ, impl_displayName),
     P1("com/roblox/engine/jni/user/NativeUserJavaInterface", "getAlternateName",
        "()Ljava/lang/String;", PBXRET_OBJ, impl_username),
     P1("com/roblox/engine/jni/user/NativeUserJavaInterface", "getPlatformName",

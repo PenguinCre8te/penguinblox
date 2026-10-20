@@ -2,6 +2,8 @@
 """PenguinBlox CLI: the single entry point for the whole pipeline.
 
   ./pbx fetch | extract | patch | build | compat | check | all
+  ./pbx login [COOKIE]       store a .ROBLOSECURITY session for the next run
+  ./pbx logout               forget the stored session
   ./pbx run [-- args...]     build the loader window and start the engine
   ./pbx join <placeId>       start a game directly (skip the UI)
   ./pbx probe                dlopen + JNI_OnLoad only (no window)
@@ -32,6 +34,18 @@ SETTINGS_URL = "https://clientsettingscdn.roblox.com/v2/settings/application/And
 SETTINGS_CACHE = "workspace/cache/clientsettings.json"
 SETTINGS_SIG_CACHE = "workspace/cache/clientsettings.sig"
 BTID_FILE = "workspace/data/auth/browsertrackerid.txt"
+# The session drop-point: bootstrap.c reads this file when no PBX_COOKIE_FILE
+# is set, so anything the login command writes here is picked up by the next
+# `./pbx run` (and by `./pbx join`) with no environment variables at all.
+COOKIE_FILE = "workspace/data/auth/roblosecurity.txt"
+ACCOUNT_FILE = "workspace/data/auth/account.json"
+AUTH_URL = "https://users.roblox.com/v1/users/authenticated"
+# The app shell's own persisted state (UserId/Username/...). The engine keeps it
+# in LocalStorage/appStorage.json; on Android the Java account manager writes it
+# after a login. Without it the shell shows its account picker with "Signed out"
+# even though the CookieJar has a valid session, and never routes to Home.
+APPSTORAGE_FILE = "workspace/data/files/appData/LocalStorage/appStorage.json"
+APPSTORAGE_SEED = "workspace/data/files/appData/LocalStorage/appStorage.json.fresh"
 
 
 def step_fetch() -> None:
@@ -109,6 +123,13 @@ def step_status() -> None:
             pass
     print(f"  display: {cfg['runtime'].get('display')}  "
           f"window: {cfg['runtime']['window_width']}x{cfg['runtime']['window_height']}")
+    cookie = resolve(COOKIE_FILE)
+    acct = stored_account()
+    if cookie.is_file():
+        who = f" as @{acct['name']}" if acct and acct.get("name") else ""
+        print(f"  session: {cookie.stat().st_size} B{who}")
+    else:
+        print("  session: none (use ./pbx login)")
 
 
 def step_clean() -> None:
@@ -209,6 +230,353 @@ def browser_tracker_id() -> str:
     return v
 
 
+def extract_session_cookie(text: str) -> str:
+    """Pull the bare `.ROBLOSECURITY` value out of whatever was pasted.
+
+    Accepted shapes, because every browser exports cookies differently:
+      * the bare value (`_|WARNING:-DO-NOT-SHARE-THIS...|_...`)
+      * `.ROBLOSECURITY=<value>` / `Cookie: .ROBLOSECURITY=<value>; ...`
+      * a full request header (`a=b; .ROBLOSECURITY=...; c=d`)
+      * a JSON export from EditThisCookie / Cookie-Editor
+        (`[{"name": ".ROBLOSECURITY", "value": "..."}]` or `{"cookies": [...]}`)
+      * a Netscape `cookies.txt` (tab separated, name in column 6)
+    """
+    t = text.strip().lstrip("\ufeff")
+    if not t:
+        raise SystemExit("login: empty input")
+
+    value = ""
+    if t[0] in "[{":
+        try:
+            data = json.loads(t)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"login: input starts with '{t[0]}' but is not JSON ({exc})")
+        if isinstance(data, dict) and isinstance(data.get("cookies"), list):
+            items = data["cookies"]
+        elif isinstance(data, list):
+            items = data
+        elif isinstance(data, dict):
+            items = [data]
+        else:
+            items = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or item.get("Name") or "")
+            if name in (".ROBLOSECURITY", "ROBLOSECURITY"):
+                value = str(item.get("value") or item.get("Value") or "")
+                break
+        if not value:
+            raise SystemExit("login: that JSON export has no .ROBLOSECURITY cookie")
+    elif any(line.count("\t") >= 6 for line in t.splitlines()):
+        for line in t.splitlines():
+            cols = [c.strip() for c in line.split("\t")]
+            if len(cols) >= 7 and cols[5] in (".ROBLOSECURITY", "ROBLOSECURITY"):
+                value = cols[6]
+                break
+        if not value:
+            raise SystemExit("login: that cookies.txt has no .ROBLOSECURITY row")
+    else:
+        s = t
+        if s.lower().startswith("cookie:"):
+            s = s[7:].strip()
+        if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
+            s = s[1:-1].strip()
+        at = s.find(".ROBLOSECURITY=")
+        if at < 0:
+            at = s.find("ROBLOSECURITY=")
+        if at >= 0:
+            value = s[at:].split("=", 1)[1].split(";")[0].splitlines()[0]
+        elif ";" in s or "\n" in s:
+            raise SystemExit("login: that looks like a cookie list but has no .ROBLOSECURITY")
+        else:
+            value = s
+
+    value = value.strip().strip("\"'").strip()
+    # Cookie values never contain whitespace; a pasted line break would end up
+    # inside the Cookie header and the engine would reject it.
+    value = "".join(value.split())
+    if not value:
+        raise SystemExit("login: empty .ROBLOSECURITY value")
+    return value
+
+
+def verify_session(cookie: str) -> dict:
+    """Ask Roblox who the cookie belongs to (the same call the app makes).
+
+    Returns {"id": int, "name": str, "displayName": str}. Raises HTTPError for
+    an HTTP answer and URLError/OSError for a transport problem, so the caller
+    can tell "the token is dead" (401) from "we are offline".
+    """
+    req = urllib.request.Request(
+        AUTH_URL,
+        headers={
+            "Cookie": f".ROBLOSECURITY={cookie}",
+            "User-Agent": f"Roblox/Android/{roblox_version()}",
+            "Accept": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        body = json.loads(resp.read())
+    return {
+        "id": int(body.get("id", 0)),
+        "name": str(body.get("name", "")),
+        "displayName": str(body.get("displayName") or body.get("name", "")),
+    }
+
+
+def save_session(cookie: str, account: dict | None) -> Path:
+    path = resolve(COOKIE_FILE)
+    ensure_dir(path.parent)
+    path.write_text(cookie + "\n")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    acct = resolve(ACCOUNT_FILE)
+    if account:
+        acct.write_text(json.dumps({**account, "savedAt": int(time.time())}, indent=2) + "\n")
+        try:
+            os.chmod(acct, 0o600)
+        except OSError:
+            pass
+    elif acct.is_file():
+        acct.unlink()
+    return path
+
+
+def stored_account() -> dict | None:
+    path = resolve(ACCOUNT_FILE)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def apply_account_state(account: dict | None) -> bool:
+    """Mirror `account` into the app shell's persisted state (or clear it).
+
+    The universal app does not read the CookieJar to decide whether the account
+    picker row is signed in: it reads its own AppStorage mirror
+    (`UserId`, `Username`, `DisplayName`, `PreviousAccountsList`, ...), which on
+    a device the Java account manager fills in after a successful login. With
+    only the cookie injected the shell stays on "Signed out" forever, so the
+    login command writes the same fields the app would have written.
+
+    Returns True when the file changed. Missing files are seeded from
+    appStorage.json.fresh (a real client's defaults) when available; a fresh
+    install without either file is left alone, because the engine creates it on
+    the first run.
+    """
+    path = resolve(APPSTORAGE_FILE)
+    if path.is_file():
+        base = path
+    elif resolve(APPSTORAGE_SEED).is_file():
+        base = resolve(APPSTORAGE_SEED)
+    else:
+        return False
+    try:
+        data = json.loads(base.read_text())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    before = json.dumps(data, sort_keys=True)
+
+    if account is None:
+        data["UserId"] = "-1"
+        for key in ("Username", "DisplayName", "Membership", "IsUnder13",
+                    "HasRobloxSubscription", "AccountBlob", "CredentialValue"):
+            data[key] = ""
+        try:
+            prev = json.loads(data.get("PreviousAccountsList") or "{}")
+        except ValueError:
+            prev = {}
+        if isinstance(prev, dict):
+            for ent in prev.values():
+                if isinstance(ent, dict):
+                    ent["signOutTimestamp"] = int(time.time())
+                    ent["showInAccountPicker"] = True
+            data["PreviousAccountsList"] = json.dumps(prev)
+    else:
+        uid = str(account.get("id") or "")
+        name = str(account.get("name") or "")
+        display = str(account.get("displayName") or name)
+        if not uid or not name:
+            return False
+        data.update({
+            "UserId": uid,
+            "Username": name,
+            "DisplayName": display,
+            "Membership": str(account.get("membership", "None")),
+            "IsUnder13": "false",
+            "HasRobloxSubscription": "false",
+            "AuthenticatedTheme": data.get("AuthenticatedTheme") or "light",
+            "CredentialValue": name,
+        })
+        try:
+            prev = json.loads(data.get("PreviousAccountsList") or "{}")
+        except ValueError:
+            prev = {}
+        if not isinstance(prev, dict):
+            prev = {}
+        ent = prev.get(uid)
+        if not isinstance(ent, dict):
+            ent = {}
+        ent.pop("signOutTimestamp", None)
+        ent.update({
+            "username": name,
+            "userIdentifier": name,
+            "userId": uid,
+            "displayName": display,
+            "showInAccountPicker": True,
+            "signInTimestamp": int(time.time()),
+        })
+        prev[uid] = ent
+        data["PreviousAccountsList"] = json.dumps(prev)
+
+    if json.dumps(data, sort_keys=True) == before:
+        return False
+    ensure_dir(path.parent)
+    tmp = path.with_suffix(path.suffix + ".pbxtmp")
+    tmp.write_text(json.dumps(data, separators=(",", ":")) + "\n")
+    os.replace(tmp, path)
+    return True
+
+
+def step_login(args: list[str]) -> None:
+    """`./pbx login`: store a .ROBLOSECURITY value for the next `run`/`join`.
+
+    The value can be given inline, with --file <export>, or on stdin:
+
+        ./pbx login '_|WARNING:-DO-NOT-SHARE...|_...'
+        ./pbx login --file cookies.json
+        pbpaste | ./pbx login          # or: xclip -o | ./pbx login
+
+    The session is checked against users.roblox.com/v1/users/authenticated
+    before it is written (that is the exact endpoint the app uses to decide
+    whether to show its login page), and the account id/name are stored next to
+    it so `./pbx run` reports the right user. --no-verify skips the check (for
+    when Roblox is unreachable); a 401 is still refused because a dead token
+    only produces the grey login screen.
+    """
+    import urllib.error
+
+    verify = True
+    source: str | None = None
+    cookie_arg: str | None = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--help"):
+            print("usage: ./pbx login [COOKIE] [--file PATH] [--no-verify]")
+            print("       ./pbx login -            # read stdin")
+            return
+        if a == "--no-verify":
+            verify = False
+        elif a == "--file":
+            i += 1
+            if i >= len(args):
+                raise SystemExit("login: --file needs a path")
+            source = args[i]
+        elif a == "-":
+            source = "-"
+        elif a.startswith("-"):
+            raise SystemExit(f"login: unknown option {a!r}")
+        elif cookie_arg is None:
+            cookie_arg = a
+        else:
+            raise SystemExit("login: too many arguments (quote the cookie value)")
+        i += 1
+
+    if source == "-" or (source is None and cookie_arg is None):
+        if source is None and sys.stdin.isatty():
+            try:
+                cookie_arg = input("Paste the .ROBLOSECURITY value: ")
+            except EOFError:
+                raise SystemExit("login: no input")
+        else:
+            raw = sys.stdin.read()
+            if not raw.strip():
+                raise SystemExit("login: no input on stdin")
+            cookie_arg = raw
+    if source not in (None, "-"):
+        try:
+            cookie_arg = Path(source).expanduser().read_text()
+        except OSError as exc:
+            raise SystemExit(f"login: cannot read {source}: {exc}")
+
+    cookie = extract_session_cookie(cookie_arg or "")
+    account: dict | None = None
+    if verify:
+        try:
+            account = verify_session(cookie)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                raise SystemExit(
+                    "login: Roblox rejected this .ROBLOSECURITY "
+                    f"(HTTP {exc.code}) — it is expired, revoked, or was copied "
+                    "from a logged-out session.\n"
+                    "       Copy a fresh value from a browser that is signed in "
+                    "to roblox.com (DevTools → Application → Cookies → "
+                    ".ROBLOSECURITY) and try again."
+                )
+            print(f"login: warning: verification returned HTTP {exc.code}; "
+                  "saving anyway", file=sys.stderr)
+        except (urllib.error.URLError, OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"login: warning: could not verify with Roblox ({exc}); "
+                  "saving anyway", file=sys.stderr)
+
+    path = save_session(cookie, account)
+    rel = path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
+    print(f"login: session saved to {rel} ({len(cookie)} B)")
+    if account:
+        name = account.get("displayName") or account["name"]
+        print(f"login: signed in as {name} (@{account['name']}, id {account['id']})")
+        if account["name"]:
+            print(f"login: `./pbx run` will boot the app as @{account['name']}")
+    else:
+        print("login: `./pbx run` will pick this session up on the next boot")
+        # Without a verified identity we cannot fill the shell's AccountBlob
+        # mirror; reuse the previous one so an offline import of the same
+        # account does not knock the app back to "Signed out".
+        account = stored_account()
+        if account:
+            print(f"login: keeping the app shell state for @{account.get('name')} "
+                  "(cookie not verified)")
+    if account and apply_account_state(account):
+        print("login: app shell state updated (UserId/Username/account list)")
+        print("login: the shell will skip its 'Signed out' landing on the next run")
+    return
+
+
+def step_logout(args: list[str]) -> None:
+    """`./pbx logout`: forget the stored session (does not revoke it)."""
+    if args and args[0] not in ("-h", "--help"):
+        raise SystemExit("logout: takes no arguments")
+    if args:
+        print("usage: ./pbx logout")
+        return
+    removed = []
+    for rel in (COOKIE_FILE, ACCOUNT_FILE):
+        p = resolve(rel)
+        if p.is_file():
+            p.unlink()
+            removed.append(rel)
+    if removed:
+        print("logout: removed " + ", ".join(removed))
+    else:
+        print("logout: no stored session")
+    if apply_account_state(None):
+        print("logout: app shell state cleared (it will show its sign-in landing)")
+    print("logout: the token itself is still valid on Roblox's side; "
+          "revoke it from Settings → Security if it leaked")
+    return
+
+
 def loader_env(boot_level: str) -> dict[str, str]:
     cfg = load_config()
     env = dict(os.environ)
@@ -224,6 +592,20 @@ def loader_env(boot_level: str) -> dict[str, str]:
     # config/config.toml [runtime] platform.
     env.setdefault("PBX_PLATFORM", cfg["runtime"].get("platform", "desktop"))
     env["PBX_ROBLOX_VERSION"] = roblox_version()
+    # `./pbx login` stores who the cookie belongs to; report that identity to
+    # the engine (the Java layer normally gets it from the session). An explicit
+    # PBX_USERNAME/PBX_USER_ID still wins over the stored account.
+    account = stored_account()
+    if account:
+        if account.get("name"):
+            env.setdefault("PBX_USERNAME", str(account["name"]))
+        if account.get("id"):
+            env.setdefault("PBX_USER_ID", str(account["id"]))
+        if account.get("displayName"):
+            env.setdefault("PBX_DISPLAY_NAME", str(account["displayName"]))
+        # Keep the shell's persisted account mirror in sync (it may have been
+        # reset by an in-app sign-out or by a run before this feature existed).
+        apply_account_state(account)
     env.setdefault("PBX_BOOT_LEVEL", boot_level)
     # An explicit PBX_CLIENT_SETTINGS (inline JSON) is a debug override and wins
     # over the fetched document inside the loader.
@@ -327,6 +709,10 @@ def main(argv: list[str]) -> None:
         step_run(rest, probe=False)
     elif cmd == "join":
         step_join(rest)
+    elif cmd == "login":
+        step_login(rest)
+    elif cmd == "logout":
+        step_logout(rest)
     elif cmd == "probe":
         step_run(rest, probe=True)
     elif cmd in dispatch:

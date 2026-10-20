@@ -265,6 +265,19 @@ use `PT_DYNAMIC`, not sections.
    * the session cookie is pushed into the engine's `CookieJar` the way the Java
      shell does it (`nativeSetMultipleCookies`), from `PBX_COOKIE_FILE`
      (default `workspace/data/auth/roblosecurity.txt`); *see* README "Logging in";
+   * `./pbx login [value|--file export]` imports a `.ROBLOSECURITY` value
+     (bare, header, `Cookie:` line, EditThisCookie JSON, or Netscape
+     `cookies.txt`), verifies it against
+     `users.roblox.com/v1/users/authenticated`, writes the file above with mode
+     `0600`, and stores the account id/name in
+     `workspace/data/auth/account.json` so `./pbx run` reports the right user;
+     `./pbx logout` forgets both files;
+   * `./pbx login` also mirrors the account into the shell's AppStorage
+     (`workspace/data/files/appData/LocalStorage/appStorage.json`:
+     `UserId`/`Username`/`DisplayName`/`PreviousAccountsList`), because the
+     account picker reads that file, not the cookie; without it the shell sits
+     on *Signed out* forever. `loader_env()` re-applies the mirror before every
+     launch, so a reset does not strand the next boot;
    * the **client-settings document** is fetched by `./pbx` and handed to the
      engine as the JSON it actually parses (`nativeInitClientSettings(settings,
      overrides, signature)` from `workspace/cache/clientsettings.json` + `.sig`).
@@ -451,6 +464,21 @@ use `PT_DYNAMIC`, not sections.
  7. *Accept:* the challenge completes in the PenguinBlox window, the loader
     logs the pushed cookies, and closing the window makes the shell retry and
     land signed in.
+ 8. **Known gap (2026-10-20):** the page side is complete and verified — the
+    hybrid bridge emits `challengePageLoaded/Parsed/Initialized/Completed`
+    (with `redemptionToken`/`sessionId`) — but the universal app never reacts:
+    neither the `WebView.handleJavascriptCallback` bus message nor
+    `BrowserService.JavaScriptCallback` (MemStorage), nor the engine's direct
+    `DataModelServices::signalJavaScriptCallback` route (forced by clearing the
+    two FFlag bytes that select the bus path), produces an
+    `executeJavaScript`, a login retry, or a screen change. `handleWindowClose`
+    and the Back key are ignored too, so the shell stays on the black challenge
+    overlay. Until that wire contract is found, the supported way to sign in is
+    `./pbx login` (P6), which is also what the login UI itself would have to
+    produce.
+ 9. Loader-side flags for this work: `PBX_WEBVIEW`, `PBX_WEBVIEW_KEEP`,
+    `PBX_BROWSER_AUTOCLOSE`, `PBX_BROWSER_UA`, `PBX_BROWSER_SNAPSHOT`,
+    `PBX_BROWSER_DUMP_DOM`, `PBX_TRACE_BUS` (see README).
 
 ## 7. Risks & mitigations
 
