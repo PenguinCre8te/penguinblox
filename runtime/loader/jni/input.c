@@ -518,6 +518,23 @@ void pbx_input_probe_gate(void) {
     }
     fprintf(stderr, "\n");
 }
+/* `./pbx shot`: move the pointer a hair so the shell repaints. The engine only
+ * calls eglSwapBuffers when something changes (the signed-in Home page can sit
+ * at swap 5 forever), so a screenshot request needs a reason to draw. A hover
+ * change is the least invasive one: no click, no state change in the app. */
+void pbx_input_nudge(void) {
+    if (!g.active) return;
+    static int flip;
+    float x = g.x, y = g.y;
+    if (x < 4 && y < 4) { x = 32; y = 32; }
+    x += (flip++ & 1) ? 2.0f : -2.0f;
+    if (x < 1) x = 1;
+    if (g.mode & 2) do_mouse_move(x, y, x - g.x, y - g.y);
+    else if (g.mode & 1) do_touch(A(PBX_ACT_MOVE), x, y, 0);
+    g.x = x;
+    g.y = y;
+}
+
 void pbx_input_auto_tap_tick(int frame) {
     (void)frame;
     pbx_textinput_tick();   /* deferred initial textbox sync, if any */

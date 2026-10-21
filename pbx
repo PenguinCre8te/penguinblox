@@ -5,6 +5,7 @@
   ./pbx login [COOKIE]       store a .ROBLOSECURITY session for the next run
   ./pbx logout               forget the stored session
   ./pbx run [-- args...]     build the loader window and start the engine
+  ./pbx shot [out.png]       grab the running window's current frame
   ./pbx join <placeId>       start a game directly (skip the UI)
   ./pbx probe                dlopen + JNI_OnLoad only (no window)
   ./pbx inspect              list JNI entry points of the patched lib
@@ -37,6 +38,7 @@ BTID_FILE = "workspace/data/auth/browsertrackerid.txt"
 # The session drop-point: bootstrap.c reads this file when no PBX_COOKIE_FILE
 # is set, so anything the login command writes here is picked up by the next
 # `./pbx run` (and by `./pbx join`) with no environment variables at all.
+SHOTS_DIR = "workspace/data/shots"
 COOKIE_FILE = "workspace/data/auth/roblosecurity.txt"
 ACCOUNT_FILE = "workspace/data/auth/account.json"
 AUTH_URL = "https://users.roblox.com/v1/users/authenticated"
@@ -615,7 +617,67 @@ def loader_env(boot_level: str) -> dict[str, str]:
             env["PBX_CLIENT_SETTINGS_FILE"] = str(cs[0])
             env["PBX_CLIENT_SETTINGS_SIG"] = cs[1]
     env.setdefault("PBX_BROWSER_TRACKER_ID", browser_tracker_id())
+    # `./pbx shot` support: the loader's libEGL shim needs a path prefix for the
+    # frame it captures on SIGUSR1. Automatic swap-count dumps stay off (the
+    # empty PBX_DUMP_AT) unless the caller asked for them.
+    if not env.get("PBX_DUMP_FRAME"):
+        env["PBX_DUMP_FRAME"] = str(ensure_dir(resolve(SHOTS_DIR)) / "frame")
+        env.setdefault("PBX_DUMP_AT", "")
     return env
+
+
+def shot_base() -> Path:
+    """Path prefix the running loader's libEGL shim was given."""
+    env = os.environ.get("PBX_DUMP_FRAME")
+    return Path(env) if env else resolve(SHOTS_DIR) / "frame"
+
+
+def step_shot(args: list[str]) -> None:
+    """`./pbx shot [out.png]`: grab the running loader's current frame.
+
+    Drops `<PBX_DUMP_FRAME>.request`; the loader hands it to the libEGL shim,
+    which dumps the next swapped frame to `<PBX_DUMP_FRAME>.latest.ppm` (the
+    loader nudges the pointer so a static screen repaints). Then converts it to
+    a PNG.
+    """
+    out = Path(args[0]) if args else resolve(SHOTS_DIR) / "latest.png"
+    latest = Path(str(shot_base()) + ".latest.ppm")
+    request = Path(str(shot_base()) + ".request")
+    pids = subprocess.run(["pgrep", "-x", "Main"], capture_output=True,
+                          text=True).stdout.split()
+    if not pids:
+        raise SystemExit("shot: no loader is running (start one with `./pbx run`)")
+    before = latest.stat().st_mtime_ns if latest.exists() else -1
+    ensure_dir(request.parent)
+    request.write_text(f"{os.getpid()}\n")
+    deadline = time.time() + 6.0
+    while time.time() < deadline:
+        try:
+            st = latest.stat()
+        except FileNotFoundError:
+            time.sleep(0.05)
+            continue
+        if st.st_mtime_ns != before and st.st_size > 0:
+            # Let the render thread close the file before we read it.
+            size = st.st_size
+            time.sleep(0.05)
+            if latest.stat().st_size == size:
+                break
+        time.sleep(0.05)
+    else:
+        try:
+            request.unlink()
+        except OSError:
+            pass
+        raise SystemExit(
+            "shot: no frame captured — is the loader running from `./pbx run` "
+            f"(it must have PBX_DUMP_FRAME={shot_base()})?")
+    ensure_dir(out.parent)
+    conv = subprocess.run(["convert", str(latest), str(out)],
+                          capture_output=True, text=True)
+    if conv.returncode != 0:
+        raise SystemExit(f"shot: convert failed: {conv.stderr.strip() or conv.returncode}")
+    print(f"shot: {out}")
 
 
 JOIN_OPTS = {
@@ -707,6 +769,8 @@ def main(argv: list[str]) -> None:
     dispatch["clean"] = step_clean
     if cmd == "run":
         step_run(rest, probe=False)
+    elif cmd == "shot":
+        step_shot(rest)
     elif cmd == "join":
         step_join(rest)
     elif cmd == "login":

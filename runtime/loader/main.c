@@ -22,6 +22,29 @@ volatile int pbx_want_quit = 0;
 
 int pbx_bootstrap(void *handle, int level, const char *version);
 int pbx_bootstrap_notify_surface(void *handle);
+/* libEGL shim: on-demand frame capture for `./pbx shot`. The utility drops
+ * "<PBX_DUMP_FRAME>.request"; we hand the request to the shim and nudge the
+ * pointer so the (otherwise idle) shell repaints. The shim is dlopen'd
+ * globally, not linked into the loader, so resolve it at runtime like input.c
+ * does for pbx_egl_swap_count. */
+static void (*shot_request)(void);
+static int (*shot_pending)(void);
+
+static void poll_shot_request(void) {
+    static char req[4200];
+    static int inited;
+    if (!inited) {
+        inited = 1;
+        const char *base = getenv("PBX_DUMP_FRAME");
+        if (base && *base) snprintf(req, sizeof req, "%s.request", base);
+        shot_request = (void (*)(void))dlsym(RTLD_DEFAULT, "pbx_egl_request_shot");
+        shot_pending = (int (*)(void))dlsym(RTLD_DEFAULT, "pbx_egl_shot_pending");
+    }
+    if (!req[0] || !shot_request) return;
+    if (access(req, F_OK) != 0) return;
+    unlink(req);
+    shot_request();
+}
 
 static void on_fatal(int sig) {
     void *frames[64];
@@ -235,6 +258,19 @@ int main(int argc, char **argv) {
         pbx_input_auto_tap_tick((int)tick);
         pbx_browser_tick();
         pbx_webview_probe_tick();
+        /* `./pbx shot`: make the shell repaint so the next swap can be
+         * captured — a pointer nudge each loop, plus one surface re-issue in
+         * case the app is fully idle. */
+        {
+            static int shot_seen;
+            poll_shot_request();
+            int shot = shot_pending ? shot_pending() : 0;
+            if (shot) {
+                pbx_input_nudge();
+                if (!shot_seen) pbx_bootstrap_notify_surface(handle);
+            }
+            shot_seen = shot;
+        }
         if ((++tick % 60) == 0) {
             clock_gettime(CLOCK_MONOTONIC, &t_now);
             double el = (double)(t_now.tv_sec - t_start.tv_sec) +

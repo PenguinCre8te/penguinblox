@@ -68,6 +68,7 @@ or directly:
 ./pbx run                  # launch (home page)
 ./pbx run --size 1920x1080 # extra args go to the loader
 ./pbx join 1818            # boot straight into a place (no UI clicking)
+./pbx shot                 # grab the running window -> workspace/data/shots/latest.png
 ./pbx probe                # dlopen + JNI_OnLoad only, no window
 ./pbx inspect              # list JNI entry points of the patched engine
 ./pbx status | clean
@@ -648,8 +649,8 @@ Diagnostics and test harnesses:
 | `PBX_TRACE_DNS` / `PBX_TRACE_THREADS` / `PBX_TRACE_LOOPER` / `PBX_TRACE_JNI` | resolver, pthread, `ALooper` and JNI call tracing |
 | `PBX_TRACE_URLS` | log any Java call whose string argument looks like a URL (finds the platform seam for in-app browser pages) |
 | `PBX_DEBUG_JNI` / `PBX_DEBUG_MMAP` / `PBX_DEBUG_SYSCONF` / `PBX_DEBUG_TLS` | fake-JVM dispatch, allocator `mmap`s, `sysconf` calls, pthread TLS |
-| `PBX_DUMP_FRAME` | basename for in-process frame capture (`<name>.<swap>.ppm`) |
-| `PBX_DUMP_AT` | which swaps to dump: `"120,500"` or a range `"400-700"` (default `"120,500,1000"`) |
+| `PBX_DUMP_FRAME` | path prefix for in-process frame capture; `./pbx shot` needs it (set by `./pbx run`) |
+| `PBX_DUMP_AT` | which swaps to dump: `"120,500"` or a range `"400-700"`; empty means only `./pbx shot`; unset uses `"120,500,1000"` |
 | `PBX_DUMP_CROP` | `"x,y,w,h"` in top-left window coordinates; dumps a crop instead of the full frame |
 | `PBX_EXTRA_CALLS` | extra zero-argument engine natives to invoke after the app-bridge V2 sequence, e.g. `"NativeReportingInterface_applicationForegrounded"` |
 | `PBX_FLAG_NAMES` | comma-separated fast-flag names to resolve through the engine's flag provider at bootstrap (diagnostics) |
@@ -662,9 +663,20 @@ Diagnostics and test harnesses:
 | `PBX_POKE` | `"<offset>:<value>,…"` (hex) — write 16-bit words into the engine's image at boot; used to raise a DFLog category's level |
 | `PBX_WEBVIEW` / `PBX_WEBVIEW_SELFTEST` / `PBX_WEBVIEW_KEEP` | WebView platform: `external` (default) \| `log` \| `off`; round-trip self-test; keep the engine's overlay up (see "Web pages") |
 
-`PBX_DUMP_FRAME` is the main verification tool: each dumped frame logs
+`./pbx shot [out.png]` is the main verification tool: it asks the running
+loader for a picture of exactly what the engine rendered (no compositor or
+desktop capture involved). The loader's `libEGL` shim grabs the back buffer on
+the next swap and writes `<PBX_DUMP_FRAME>.latest.ppm`; the command waits for
+it and converts it to a PNG. Because a static screen may not swap at all, the
+loader nudges the pointer and re-issues the surface after a request, which
+makes the shell repaint first.
+
+Automatic capture is still available with `PBX_DUMP_FRAME` + `PBX_DUMP_AT`
+(swap counts, or `from-to` ranges) for a frame series; each dump logs
 `dumped swap <n> WxH at x,y -> path (nz=<non-zero bytes> hash=<fnv32>)`, so a
-series can be diffed numerically straight from the log.
+series can be diffed numerically straight from the log. Set `PBX_DUMP_AT` to an
+empty string to keep the automatic dumps off while still allowing
+`./pbx shot`.
 
 Engine logs are *not* on stderr: the engine writes its own `FLog` output to
 `workspace/data/files/appData/logs/<version>_<timestamp>_Player_<hash>_last.log`.

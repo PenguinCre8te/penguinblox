@@ -27,6 +27,11 @@ void pbx_input_auto_tap_tick(int frame);
  * state, including the window/input pointer that nativePassInput consults. */
 void pbx_input_probe_gate(void);
 
+/* Nudge the pointer by a couple of pixels. The shell repaints on hover
+ * changes, so `./pbx shot` uses this to make a static screen produce a new
+ * frame (the engine otherwise only swaps when something changes). */
+void pbx_input_nudge(void);
+
 #ifdef __cplusplus
 }
 #endif

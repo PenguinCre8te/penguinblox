@@ -246,13 +246,25 @@ EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface surf, EGLint attr,
     return r;
 }
 
-/* Optional in-process frame capture: with PBX_DUMP_FRAME=/path/frame.ppm the
- * wrapper grabs the back buffer right before a swap. Dump swap counts come from
- * $PBX_DUMP_AT (comma separated numbers and/or "from-to" ranges; default
- * "120,500,1000"). $PBX_DUMP_CROP="x,y,w,h" (top-left origin) dumps just one
- * rectangle, which makes per-frame series cheap. Each dump logs a pixel hash so
- * a series can be diffed straight from the log. This exists because the window
- * lives on a Wayland compositor we cannot always screenshot. */
+/* Optional in-process frame capture. Two ways to get a picture of what the
+ * engine actually rendered:
+ *
+ *   PBX_DUMP_AT=<swap list>   dump at those eglSwapBuffers counts (a series)
+ *   pbx_egl_request_shot()    dump the next swapped frame (`./pbx shot`)
+ *
+ * PBX_DUMP_FRAME is the path prefix (`./pbx run` sets it by default). An
+ * on-demand capture goes to "<base>.shot<N>.ppm" and is mirrored to
+ * "<base>.latest.ppm" so a helper can pick it up without guessing the number.
+ * $PBX_DUMP_CROP="x,y,w,h" (top-left origin) limits either kind to a rectangle.
+ * Each dump logs a pixel hash, so a series can be diffed from the log alone.
+ *
+ * Swap counts alone are not enough: the engine only swaps when something
+ * changes, so the signed-in Home page can sit at swap 5 for minutes. The loader
+ * polls for "<base>.request" (`./pbx shot` creates it), calls
+ * pbx_egl_request_shot() and nudges the pointer, which makes the shell repaint
+ * and lands the shot on the next frame. A control file is used instead of a
+ * signal: the engine's crash reporter resets signal dispositions, so SIGUSR1
+ * killed the process instead of reaching us. */
 
 /* Total eglSwapBuffers calls; the loader reads this to time its synthetic
  * input events against rendered frames. */
@@ -260,54 +272,20 @@ unsigned long pbx_egl_swap_count;
 
 #define PBX_DUMP_MAX 1024
 
-static void maybe_dump_frame(EGLDisplay dpy, EGLSurface surf) {
-    static const char *base;
-    static int done;
+static volatile int g_shot_req;
+static unsigned g_shot_no;
+
+/* The loader calls this when it sees "<PBX_DUMP_FRAME>.request", then polls
+ * pbx_egl_shot_pending() while nudging the pointer. */
+void pbx_egl_request_shot(void) { g_shot_req = 1; }
+
+/* True while a requested capture has not been served yet. */
+int pbx_egl_shot_pending(void) { return g_shot_req != 0; }
+
+static void dump_surface(EGLDisplay dpy, EGLSurface surf, const char *path,
+                         int crop_x, int crop_y, int crop_w, int crop_h,
+                         unsigned long label, int shot, int verbose) {
     static void *(*get_proc)(const char *);
-    static unsigned long when[PBX_DUMP_MAX];
-    static int n_when;
-    static int next;
-    static int crop_x, crop_y, crop_w, crop_h;   /* 0,0,0,0 = full surface */
-    if (done) return;
-    if (!base) {
-        base = getenv("PBX_DUMP_FRAME");
-        if (!base || !*base) { done = 1; return; }
-        const char *at = getenv("PBX_DUMP_AT");
-        if (at && *at) {
-            char buf[4096];
-            snprintf(buf, sizeof buf, "%s", at);
-            for (char *tok = strtok(buf, ","); tok && n_when < PBX_DUMP_MAX;
-                 tok = strtok(NULL, ",")) {
-                char *dash = strchr(tok, '-');
-                if (dash) {
-                    unsigned long a = strtoul(tok, NULL, 10);
-                    unsigned long b = strtoul(dash + 1, NULL, 10);
-                    for (unsigned long v = a; v <= b && n_when < PBX_DUMP_MAX; v++)
-                        when[n_when++] = v;
-                } else {
-                    when[n_when++] = strtoul(tok, NULL, 10);
-                }
-            }
-        }
-        if (n_when == 0) {
-            when[0] = 120; when[1] = 500; when[2] = 1000; n_when = 3;
-        }
-        const char *cr = getenv("PBX_DUMP_CROP");
-        if (cr && *cr)
-            sscanf(cr, "%d,%d,%d,%d", &crop_x, &crop_y, &crop_w, &crop_h);
-    }
-    if (next >= n_when) { done = 1; return; }
-    unsigned long n = pbx_egl_swap_count;
-    while (next < n_when && when[next] < n) next++;
-    if (next >= n_when) { done = 1; return; }
-    if (when[next] != n) return;
-    unsigned long this = when[next];
-    next++;
-    if (next >= n_when) done = 1;
-
-    static char path[4200];
-    snprintf(path, sizeof path, "%s.%lu.ppm", base, this);
-
     if (!get_proc) get_proc = dlsym(RTLD_DEFAULT, "eglGetProcAddress");
     if (!get_proc) return;
     typedef void (*ReadPixelsFn)(int, int, int, int, unsigned, unsigned, void *);
@@ -333,7 +311,7 @@ static void maybe_dump_frame(EGLDisplay dpy, EGLSurface surf) {
         get_int(0x80A9 /*GL_SAMPLES*/, &samples);
         get_int(0x8CA6 /*GL_FRAMEBUFFER_BINDING*/, &fbo);
         get_int(0x0C02 /*GL_READ_BUFFER*/, &rbuf);
-        if (n_when <= 4)
+        if (verbose)
             fprintf(stderr, "[EGL] dump state: samples=%d fbo=%d read_buffer=0x%x err=0x%x\n",
                     samples, fbo, rbuf, get_err ? get_err() : 0);
     }
@@ -393,8 +371,74 @@ static void maybe_dump_frame(EGLDisplay dpy, EGLSurface surf) {
     free(row);
     fclose(f);
     free(px);
-    fprintf(stderr, "[EGL] dumped swap %lu %dx%d at %d,%d -> %s (nz=%zu hash=%08x)\n",
-            this, w, h, x, y, path, nonzero, hash);
+    fprintf(stderr, "[EGL] %s%lu %dx%d at %d,%d -> %s (nz=%zu hash=%08x)\n",
+            shot ? "shot " : "dumped swap ", label, w, h, x, y, path, nonzero, hash);
+}
+
+/* The per-swap hook: serve a signalled request, then the PBX_DUMP_AT series. */
+static void maybe_dump_frame(EGLDisplay dpy, EGLSurface surf) {
+    static const char *base;
+    static int inited, done;
+    static unsigned long when[PBX_DUMP_MAX];
+    static int n_when, next;
+    static int crop_x, crop_y, crop_w, crop_h;   /* 0,0,0,0 = full surface */
+
+    if (!inited) {
+        inited = 1;
+        base = getenv("PBX_DUMP_FRAME");
+        if (!base || !*base) done = 1;
+        const char *at = getenv("PBX_DUMP_AT");
+        if (at) {
+            /* Set but empty: no automatic dumps (the loader does exactly this
+             * so `./pbx shot` is the only thing that writes frames). */
+            char buf[4096];
+            snprintf(buf, sizeof buf, "%s", at);
+            for (char *tok = strtok(buf, ","); tok && n_when < PBX_DUMP_MAX;
+                 tok = strtok(NULL, ",")) {
+                char *dash = strchr(tok, '-');
+                if (dash) {
+                    unsigned long a = strtoul(tok, NULL, 10);
+                    unsigned long b = strtoul(dash + 1, NULL, 10);
+                    for (unsigned long v = a; v <= b && n_when < PBX_DUMP_MAX; v++)
+                        when[n_when++] = v;
+                } else {
+                    when[n_when++] = strtoul(tok, NULL, 10);
+                }
+            }
+        } else {
+            when[0] = 120; when[1] = 500; when[2] = 1000; n_when = 3;
+        }
+        const char *cr = getenv("PBX_DUMP_CROP");
+        if (cr && *cr)
+            sscanf(cr, "%d,%d,%d,%d", &crop_x, &crop_y, &crop_w, &crop_h);
+    }
+
+    if (g_shot_req) {
+        g_shot_req = 0;
+        if (base && *base) {
+            char path[4200];
+            unsigned n = ++g_shot_no;
+            snprintf(path, sizeof path, "%s.shot%u.ppm", base, n);
+            dump_surface(dpy, surf, path, crop_x, crop_y, crop_w, crop_h, n, 1, 1);
+            /* Same frame under a stable name: `./pbx shot` watches this. */
+            snprintf(path, sizeof path, "%s.latest.ppm", base);
+            dump_surface(dpy, surf, path, crop_x, crop_y, crop_w, crop_h, n, 1, 0);
+        }
+    }
+
+    if (done || n_when == 0) return;
+    unsigned long n = pbx_egl_swap_count;
+    while (next < n_when && when[next] < n) next++;
+    if (next >= n_when) { done = 1; return; }
+    if (when[next] != n) return;
+    unsigned long this = when[next];
+    next++;
+    if (next >= n_when) done = 1;
+
+    char path[4200];
+    snprintf(path, sizeof path, "%s.%lu.ppm", base, this);
+    dump_surface(dpy, surf, path, crop_x, crop_y, crop_w, crop_h, this, 0,
+                 n_when <= 4);
 }
 
 /* --- optional GL call tracing (PBX_TRACE_GL=1) --------------------------

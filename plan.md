@@ -227,8 +227,9 @@ use `PT_DYNAMIC`, not sections.
    density before it is handed over (`PBX_INPUT_SCALE`, default `1/dpiScale`).
 3. ✅ *Accept (docs):* `README.md` (quickstart, architecture, config reference,
    troubleshooting matrix, known limitations); `./pbx status|clean` added.
-   Verification harness: `PBX_DUMP_FRAME` + `PBX_DUMP_AT` + `PBX_DUMP_CROP`
-   (per-frame pixel hashes) and `PBX_AUTO_TAP` (timed synthetic taps).
+   Verification harness: `./pbx shot` (on-demand PNG of the rendered frame),
+   `PBX_DUMP_FRAME` + `PBX_DUMP_AT` + `PBX_DUMP_CROP` (per-frame pixel hashes)
+   and `PBX_AUTO_TAP` (timed synthetic taps).
 4. ⚠ *Not met:* audio is stubbed, mediandk video is stubbed, and there is no
    crash watchdog / log rotation. These are independent of P4's
    input/polish scope.
