@@ -377,6 +377,8 @@ int pbx_bootstrap(void *handle, int level, const char *version) {
     /* ...and tell the engine the flag system is ready to be used. */
     pbx_flags_mark_loaded(handle);
     pbx_debug_poke(handle);
+    pbx_debug_dump_cats(handle);
+    pbx_debug_poke_flag(handle);
 
     /* Client settings: hand the engine the settings document it would normally
      * have fetched over HTTP. Done here (after PBX_POKE) so the

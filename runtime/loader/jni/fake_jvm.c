@@ -10,6 +10,8 @@
 #define _GNU_SOURCE
 #include "fake_jvm.h"
 
+#include <time.h>
+
 #include <dlfcn.h>
 #include <inttypes.h>
 #include <pthread.h>
@@ -1001,10 +1003,18 @@ static jobject impl_Class_getName(JNIEnv *e, jobject self, const jvalue *a) {
  * including opening an in-app browser page. There is no platform, so the
  * request is otherwise silent; logging both halves is what makes it visible. */
 static void dump_notification(const char *what, const jvalue *a) {
+    static unsigned long *swap_ctr;
+    static struct timespec t0;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (t0.tv_sec == 0) t0 = now;
+    if (!swap_ctr) swap_ctr = (unsigned long *)dlsym(RTLD_DEFAULT, "pbx_egl_swap_count");
+    double t = (double)(now.tv_sec - t0.tv_sec) +
+               (double)(now.tv_nsec - t0.tv_nsec) / 1e9;
     char *kind = pbx_jstring_dup((jstring)a[0].l);
     char *body = pbx_jstring_dup((jstring)a[1].l);
-    fprintf(stderr, "[app] %s kind=%s payload=%.600s\n", what, kind ? kind : "",
-            body ? body : "");
+    fprintf(stderr, "[app] %s t=%.2f swaps=%lu kind=%s payload=%.600s\n", what,
+            t, swap_ctr ? *swap_ctr : 0, kind ? kind : "", body ? body : "");
     free((void *)kind);
     free((void *)body);
 }
@@ -1019,6 +1029,7 @@ static void impl_onDataModelNotification(JNIEnv *e, jobject self, const jvalue *
     (void)e;
     (void)self;
     dump_notification("onDataModelNotificationCallback", a);
+    pbx_webview_late_init();
 }
 
 /* NativeGLJavaInterface.openNativeOverlay(url, params)

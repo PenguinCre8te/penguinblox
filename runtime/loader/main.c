@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "anw_contract.h"
+#include "browser.h"
 #include "fake_jvm.h"
 #include "input.h"
 #include "window.h"
@@ -191,6 +192,12 @@ int main(int argc, char **argv) {
         return 4;
     }
     fprintf(stderr, "[loader] libroblox.so loaded\n");
+    if (getenv("PBX_PRINT_BASE")) {
+        Dl_info di;
+        void *anchor = dlsym(handle, "JNI_OnLoad");
+        if (anchor && dladdr(anchor, &di))
+            fprintf(stderr, "[loader] libroblox base=%p\n", di.dli_fbase);
+    }
     /* --- fake JVM + bootstrap --- */
     pbx_jni_init(NULL, NULL);
     if (pbx_bootstrap(handle, boot_level, version) != 0) {
@@ -226,6 +233,8 @@ int main(int argc, char **argv) {
             pbx_bootstrap_notify_surface(handle);
         }
         pbx_input_auto_tap_tick((int)tick);
+        pbx_browser_tick();
+        pbx_webview_probe_tick();
         if ((++tick % 60) == 0) {
             clock_gettime(CLOCK_MONOTONIC, &t_now);
             double el = (double)(t_now.tv_sec - t_start.tv_sec) +

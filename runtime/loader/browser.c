@@ -27,6 +27,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/prctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "browser.h"
@@ -40,6 +41,41 @@ static pthread_t g_reader;
 static volatile int g_running;
 static void *g_engine;
 static char g_last_url[4096];
+static time_t g_opened_at;
+static long g_opened_frac;
+
+/* Engine calls must happen on the loader's main thread: MessageBus.getMessageId
+ * (and the rest of the JNI surface) is not safe from our reader thread, and
+ * calling it there took a fatal signal inside libroblox. The reader only queues
+ * work; the main loop drains it through pbx_browser_tick(). */
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static char *g_pend_cookie_url;
+static char *g_pend_cookie_list;
+static int g_pend_close;
+static double g_autoclose_at;   /* monotonic deadline for a finished challenge */
+/* JS callbacks to hand to the engine, in arrival order: the challenge page
+ * sends several in a burst (page-loaded, parsed, initialized, completed) and
+ * dropping any of them breaks the shell's state machine. */
+#define SIGQ 64
+typedef struct { char *s; int mem; } PbxSignal;
+static PbxSignal g_sigq[SIGQ];
+static int g_sigq_head, g_sigq_count;
+static char g_cb_name[256];
+
+static void queue_signal(const char *s, int mem) {
+    if (!s) return;
+    pthread_mutex_lock(&g_lock);
+    if (g_sigq_count == SIGQ) {
+        free(g_sigq[g_sigq_head].s);
+        g_sigq[g_sigq_head].s = NULL;
+        g_sigq_head = (g_sigq_head + 1) % SIGQ;
+        g_sigq_count--;
+    }
+    g_sigq[(g_sigq_head + g_sigq_count) % SIGQ].s = strdup(s);
+    g_sigq[(g_sigq_head + g_sigq_count) % SIGQ].mem = mem;
+    g_sigq_count++;
+    pthread_mutex_unlock(&g_lock);
+}
 
 void pbx_browser_attach_engine(void *handle) { g_engine = handle; }
 
@@ -132,7 +168,25 @@ static void push_cookies(const char *url, const char *list) {
         BL("exception in nativeSetMultipleCookies\n");
         (*env)->ExceptionClear(env);
     }
-    BL("pushed %zuB of cookies into the engine jar\n", strlen(list));
+    /* Names only: values are session material. */
+    char names[512];
+    size_t n = 0;
+    names[0] = 0;
+    for (const char *p = list; *p;) {
+        const char *eq = strchr(p, '=');
+        const char *end = strchr(p, ';');
+        size_t len = (eq ? (size_t)(eq - p) : (end ? (size_t)(end - p) : strlen(p)));
+        if (len && n + len + 2 < sizeof names) {
+            if (n) names[n++] = ' ';
+            memcpy(names + n, p, len);
+            n += len;
+            names[n] = 0;
+        }
+        if (!end) break;
+        p = end + 1;
+        while (*p == ' ') p++;
+    }
+    BL("pushed %zuB of cookies into the engine jar: %s\n", strlen(list), names);
 }
 
 /* ---- socket reader ------------------------------------------------------ */
@@ -142,6 +196,26 @@ static void handle_line(char *line) {
     if (strncmp(line, "NAV ", 4) == 0) {
         snprintf(g_last_url, sizeof g_last_url, "%s", line + 4);
         BL("nav %s\n", line + 4);
+        /* The login challenge page runs its proof of work, then replaces its
+         * URL with the bare challenge path (no query). On Android that
+         * navigation is the WebView client's "done" signal: it closes the
+         * WebView and the shell retries. Do the same, giving the page a moment
+         * to settle first. */
+        if (strstr(line + 4, "roblox.com/challenge/") && !strchr(line + 4, '?')) {
+            /* PBX_BROWSER_AUTOCLOSE=<s> overrides the delay; 0 keeps the window
+             * open (the completion callback is the real signal, and closing the
+             * window also tells the engine to take its overlay down). */
+            const char *ac = getenv("PBX_BROWSER_AUTOCLOSE");
+            double delay = ac ? atof(ac) : 1.5;
+            if (delay > 0) {
+                BL("challenge submitted; closing the window in %.1fs\n", delay);
+                struct timespec ts;
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                pthread_mutex_lock(&g_lock);
+                g_autoclose_at = (double)ts.tv_sec + (double)ts.tv_nsec / 1e9 + delay;
+                pthread_mutex_unlock(&g_lock);
+            }
+        }
     } else if (strncmp(line, "COOKIES ", 8) == 0) {
         char *url = line + 8;
         char *sp = strchr(url, ' ');
@@ -149,8 +223,47 @@ static void handle_line(char *line) {
         *sp = 0;
         char *list = sp + 1;
         BL("cookies for %s: %zuB\n", url, strlen(list));
-        persist_roblosecurity(list);
-        push_cookies(url, list);
+        pthread_mutex_lock(&g_lock);
+        free(g_pend_cookie_url);
+        free(g_pend_cookie_list);
+        g_pend_cookie_url = strdup(url);
+        g_pend_cookie_list = strdup(list);
+        pthread_mutex_unlock(&g_lock);
+    } else if (strncmp(line, "CALLBACK ", 9) == 0) {
+        /* <kind>:<payload> -- the page's hybrid signal. */
+        char *cmd = line + 9;
+        if (strncmp(cmd, "bridge:", 7) == 0) {
+            /* The Android hybrid bridge command, verbatim. The app's WebView
+             * client hands this JSON to the engine through the BrowserService
+             * memstorage channel (Java_com_roblox_engine_jni_memstorage_
+             * MemStorage_fire("BrowserService.JavaScriptCallback", json)),
+             * which is the route the universal app's browser pages listen on. */
+            BL("bridge command %s\n", cmd + 7);
+            queue_signal(cmd + 7, 1);
+            return;
+        }
+        size_t skip = 0;
+        if (strncmp(cmd, "feature:", 8) == 0) skip = 8;
+        else if (strncmp(cmd, "input:", 6) == 0) skip = 6;
+        else if (strncmp(cmd, "click:", 6) == 0) skip = 6;
+        const char *rest = cmd + skip;
+        const char *colon = strchr(rest, ':');
+        size_t nlen = colon ? (size_t)(colon - rest) : strlen(rest);
+        if (nlen >= sizeof g_cb_name) nlen = sizeof g_cb_name - 1;
+        memcpy(g_cb_name, rest, nlen);
+        g_cb_name[nlen] = 0;
+        BL("page callback '%s' (data %s)\n", g_cb_name,
+           colon ? colon + 1 : "(none)");
+        if (g_cb_name[0]) {
+            queue_signal(g_cb_name, 0);
+            if (strcmp(g_cb_name, "challengeCompleted") == 0) {
+                struct timespec ts;
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                pthread_mutex_lock(&g_lock);
+                g_autoclose_at = (double)ts.tv_sec + (double)ts.tv_nsec / 1e9 + 1.0;
+                pthread_mutex_unlock(&g_lock);
+            }
+        }
     } else if (strncmp(line, "EXTERNAL ", 9) == 0) {
         /* A scheme the page cannot handle (roblox://, mailto:, …): let the
          * desktop decide, through its xdg-open handler. */
@@ -159,10 +272,10 @@ static void handle_line(char *line) {
     } else if (strncmp(line, "DONE", 4) == 0) {
         BL("window closed%s%s\n", line[4] ? " at " : "", line[4] ? line + 5 : "");
         g_running = 0;
-        /* The user is done with the page: let the engine take its overlay down
-         * and the shell navigate back (it re-checks auth with the cookies we
-         * pushed while the page was open). */
-        pbx_webview_report_closed();
+        /* The engine call happens on the main thread (pbx_browser_tick). */
+        pthread_mutex_lock(&g_lock);
+        g_pend_close = 1;
+        pthread_mutex_unlock(&g_lock);
     } else if (strcmp(line, "READY") == 0) {
         g_running = 1;
     } else if (*line) {
@@ -200,6 +313,108 @@ static void *reader_main(void *arg) {
     }
     BL("helper connection closed\n");
     return NULL;
+}
+
+/* ---- main-thread drain -------------------------------------------------- */
+
+/* Tell the engine a WebView JavaScript callback fired. This is the native the
+ * Java WebView client calls from its injected shim when the page's hidden
+ * feature-callback inputs fire; on Android it is what completes the login
+ * challenge (and can arrive as "challenge-completed" long before the window
+ * closes). */
+static void signal_js_callback(const char *name) {
+    if (!g_engine || !name || !*name) return;
+    typedef void (*SigFn)(JNIEnv *, jclass, jstring);
+    SigFn fn = (SigFn)dlsym(
+        g_engine,
+        "Java_com_roblox_protocols_webview_WebViewProtocol_signalJavascriptCallback");
+    JNIEnv *env = pbx_jni_env();
+    if (!fn || !env) {
+        BL("cannot signal JS callback '%s' (fn=%p env=%p)\n", name,
+           (void *)fn, (void *)env);
+        return;
+    }
+    jclass cls = (*env)->FindClass(env, "com/roblox/protocols/webview/WebViewProtocol");
+    if (!cls) {
+        BL("cannot signal JS callback '%s': no class\n", name);
+        return;
+    }
+    fn(env, cls, (*env)->NewStringUTF(env, name));
+    if ((*env)->ExceptionCheck(env)) {
+        BL("exception in signalJavascriptCallback\n");
+        (*env)->ExceptionClear(env);
+    }
+    BL("signalled JS callback '%s'\n", name);
+}
+
+void pbx_browser_tick(void) {
+    char *url = NULL, *list = NULL;
+    PbxSignal sigs[SIGQ];
+    int nsigs = 0, close = 0;
+    double autoclose_at = 0;
+    pthread_mutex_lock(&g_lock);
+    url = g_pend_cookie_url;
+    list = g_pend_cookie_list;
+    g_pend_cookie_url = g_pend_cookie_list = NULL;
+    close = g_pend_close;
+    g_pend_close = 0;
+    autoclose_at = g_autoclose_at;
+    while (nsigs < SIGQ && g_sigq_count > 0) {
+        sigs[nsigs++] = g_sigq[g_sigq_head];
+        g_sigq[g_sigq_head].s = NULL;
+        g_sigq_head = (g_sigq_head + 1) % SIGQ;
+        g_sigq_count--;
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    for (int i = 0; i < nsigs; i++) {
+        if (sigs[i].mem) pbx_webview_js_callback(sigs[i].s);
+        else signal_js_callback(sigs[i].s);
+        free(sigs[i].s);
+    }
+
+    if (autoclose_at > 0) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        double now = (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+        if (now >= autoclose_at) {
+            pthread_mutex_lock(&g_lock);
+            g_autoclose_at = 0;
+            pthread_mutex_unlock(&g_lock);
+            BL("challenge finished; closing the embedded window\n");
+            pbx_browser_close();
+        }
+    }
+
+    if (list) {
+        persist_roblosecurity(list);
+        push_cookies(url, list);
+    }
+    free(url);
+    free(list);
+    if (close) {
+        /* The user is done with the page: let the engine take its overlay down
+         * and the shell retry (with the cookies pushed above). */
+        pbx_webview_report_closed();
+    }
+
+    /* PBX_BROWSER_CLOSE_AFTER=<seconds>: self-test hook that closes the window
+     * for us (the real path is the user clicking the close button). */
+    static double close_after = -2.0;
+    if (close_after == -2.0) {
+        const char *ca = getenv("PBX_BROWSER_CLOSE_AFTER");
+        close_after = (ca && *ca) ? atof(ca) : -1.0;
+    }
+    if (close_after > 0 && g_running && g_opened_at > 0) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        double el = (double)(now.tv_sec - g_opened_at) +
+                    (double)(now.tv_nsec - g_opened_frac) / 1e9;
+        if (el >= close_after) {
+            BL("PBX_BROWSER_CLOSE_AFTER: closing the window\n");
+            pbx_browser_close();
+        }
+    }
 }
 
 /* ---- API ---------------------------------------------------------------- */
@@ -247,6 +462,12 @@ int pbx_browser_open(const char *url) {
     g_fd = sv[0];
     g_pid = pid;
     g_running = 1;
+    {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        g_opened_at = ts.tv_sec;
+        g_opened_frac = ts.tv_nsec;
+    }
     snprintf(g_last_url, sizeof g_last_url, "%s", url);
     if (pthread_create(&g_reader, NULL, reader_main, NULL) != 0) {
         BL("cannot start reader thread\n");
@@ -269,19 +490,37 @@ void pbx_browser_navigate(const char *url) {
     char line[4200];
     int n = snprintf(line, sizeof line, "NAV %s\n", url);
     if (n > 0) {
-        ssize_t w = write(g_fd, line, (size_t)n);
+        ssize_t w = send(g_fd, line, (size_t)n, MSG_NOSIGNAL);
         (void)w;
     }
     BL("navigate -> %s\n", url);
 }
 
 void pbx_browser_close(void) {
-    if (g_fd >= 0) {
+    if (g_fd >= 0 && g_running) {
         const char *msg = "CLOSE\n";
-        ssize_t w = write(g_fd, msg, strlen(msg));
+        ssize_t w = send(g_fd, msg, strlen(msg), MSG_NOSIGNAL);
         (void)w;
     }
     g_running = 0;
+}
+
+/* Run JavaScript in the helper's page. The protocol is line based, so fold
+ * newlines into spaces; the snippets we get are one-liners anyway. */
+void pbx_browser_eval(const char *js) {
+    if (!js || !*js || g_fd < 0 || !g_running) return;
+    size_t n = strlen(js);
+    char *line = malloc(n + 8);
+    if (!line) return;
+    memcpy(line, "JS ", 3);
+    for (size_t i = 0; i < n; i++)
+        line[3 + i] = (js[i] == '\n' || js[i] == '\r') ? ' ' : js[i];
+    line[3 + n] = '\n';
+    line[4 + n] = 0;
+    ssize_t w = send(g_fd, line, n + 4, MSG_NOSIGNAL);
+    (void)w;
+    BL("evaluating in page: %.200s\n", js);
+    free(line);
 }
 
 void pbx_browser_shutdown(void) {

@@ -432,7 +432,7 @@ use `PT_DYNAMIC`, not sections.
     `StartGameParams` directly). TextBoxes now type live, with a caret and
     password masking, and no longer blur on a typing pause.
 
-**P11 — embedded browser: verification challenge calls back — in progress**
+**P11 — embedded browser: verification challenge calls back — done**
  1. The login **verification challenge** ("are you a robot") is a WebView page.
     P9 handed the URL to the desktop browser, where the challenge *succeeds*
     but the app never hears about it: the challenge sets session cookies
@@ -464,21 +464,35 @@ use `PT_DYNAMIC`, not sections.
  7. *Accept:* the challenge completes in the PenguinBlox window, the loader
     logs the pushed cookies, and closing the window makes the shell retry and
     land signed in.
- 8. **Known gap (2026-10-20):** the page side is complete and verified — the
-    hybrid bridge emits `challengePageLoaded/Parsed/Initialized/Completed`
-    (with `redemptionToken`/`sessionId`) — but the universal app never reacts:
-    neither the `WebView.handleJavascriptCallback` bus message nor
-    `BrowserService.JavaScriptCallback` (MemStorage), nor the engine's direct
-    `DataModelServices::signalJavaScriptCallback` route (forced by clearing the
-    two FFlag bytes that select the bus path), produces an
-    `executeJavaScript`, a login retry, or a screen change. `handleWindowClose`
-    and the Back key are ignored too, so the shell stays on the black challenge
-    overlay. Until that wire contract is found, the supported way to sign in is
-    `./pbx login` (P6), which is also what the login UI itself would have to
-    produce.
- 9. Loader-side flags for this work: `PBX_WEBVIEW`, `PBX_WEBVIEW_KEEP`,
+ 8. **Fixed (2026-10-21): the app shell was never listening.** The hybrid
+    bridge did emit `challengeCompleted`, and the native
+    `signalJavascriptCallback` did publish `{"command": …}` on
+    `WebView.handleJavascriptCallback`, but nothing consumed it. The consumer is
+    `RBX::WebViewProtocolCore`, built lazily by
+    `Subsystem<IWebViewProtocol>` and subscribed to that bus id (plus
+    `WebView.handleWindowClose`) in its constructor.
+    `initializeAndroidWebViewProtocol()` gets a subsystem handle, installs the
+    platform object on the core, and then **releases the handle**; the subsystem
+    only owns its instance while a handle is alive, so the core was destroyed
+    before the call returned and its subscriptions with it. In the Android
+    client a Java object keeps that handle; the loader now takes one itself
+    (`pbx_keep_protocol()`, called before the init so the init fills in the same
+    instance) and never releases it. With that, the engine logs
+    `challenge-completed to WebViewService`, retries the login and lands on
+    Home: `DID_LOG_IN {"userId":7406854450,…}` → `APP_READY Home` →
+    `LUA_HOME_PAGE_LOADED`. The same wire also delivers `handleWindowClose`,
+    so the overlay comes down on its own.
+ 9. Page callbacks take the Android route by default
+    (`WebViewProtocol.u()` → `signalJavascriptCallback` → bus); `PBX_JS_ROUTE`
+    can pin an older channel (`dms`, `mem`, `all`) for debugging. Other
+    loader-side flags for this work: `PBX_WEBVIEW`, `PBX_WEBVIEW_KEEP`,
     `PBX_BROWSER_AUTOCLOSE`, `PBX_BROWSER_UA`, `PBX_BROWSER_SNAPSHOT`,
     `PBX_BROWSER_DUMP_DOM`, `PBX_TRACE_BUS` (see README).
+ 10. The browser's own confirmation is independent of the bus: the
+    `challengeCompleted` page callback closes the embedded window 1.5 s after
+    the bare `/challenge/cdn/hybrid` navigation
+    (`PBX_BROWSER_AUTOCLOSE`), and the loader then publishes
+    `WebView.handleWindowClose`.
 
 ## 7. Risks & mitigations
 

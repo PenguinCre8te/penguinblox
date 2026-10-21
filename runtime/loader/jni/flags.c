@@ -32,6 +32,123 @@
  * to the ELF load base) lets us flip a category on without touching the
  * shipped bytes. Example: PBX_POKE=6aa7e08:306,6aa7df8:306
  */
+/* Diagnostic: dump the FLog category descriptor array around the well-known
+ * HttpTrace slot so new categories can be enabled without guessing. */
+/* Engineering helper: the engine keeps its FFlag table (16-byte entries:
+ * {u16 value, ..., const char *name}) in .bss and builds it at startup. FLog
+ * category levels are driven by the same table, e.g. the FFlag "HttpTrace" at
+ * a fixed offset. PBX_FFLAG_POKE=<name>[:<hex value>] finds the entry by name
+ * and rewrites its value word, which is how an engine log category is turned
+ * on without a debugger. */
+static void poke_one_flag(unsigned char *base, const char *spec) {
+    char name[128];
+    snprintf(name, sizeof name, "%s", spec);
+    char *colon = strchr(name, ':');
+    unsigned long val = 0x0406;
+    if (colon) { *colon = 0; val = strtoul(colon + 1, NULL, 16); }
+    size_t nl = strlen(name) + 1;
+    /* Find every copy of the string in the read-only image. */
+    unsigned long addrs[8];
+    int na = 0;
+    /* Segment 1 (R E) spans [0, 0x64dbe30); the next one starts at
+     * 0x64dfe40, so stop short of the unmapped gap. */
+    for (unsigned long off = 0; off + nl < 0x64dbe30 && na < 8; off++) {
+        if (memcmp(base + off, name, nl) == 0) addrs[na++] = (unsigned long)(base + off);
+    }
+    if (!na) { fprintf(stderr, "[fflag] %s: string not found\n", name); return; }
+    int hits = 0;
+    static const unsigned long k_ranges[][2] = {
+        {0x64dfe40, 0x69ee000}, /* RW segment 2 */
+        {0x69f1040, 0x7ef17a0}, /* RW segment 3 */
+    };
+    for (int r = 0; r < 2; r++)
+    for (unsigned long off = k_ranges[r][0]; off < k_ranges[r][1]; off += 8) {
+        unsigned long v = *(unsigned long *)(base + off);
+        for (int i = 0; i < na; i++) {
+            if (v != addrs[i]) continue;
+            unsigned short *w = (unsigned short *)(base + off - 8);
+            fprintf(stderr, "[fflag] %s entry=%#lx value %#lx -> %#lx\n", name,
+                    off - 8, (unsigned long)*w, val);
+            *w = (unsigned short)val;
+            hits++;
+        }
+    }
+    fprintf(stderr, "[fflag] %s: %d entr%s poked\n", name, hits,
+            hits == 1 ? "y" : "ies");
+}
+
+void pbx_debug_poke_flag(void *handle) {
+    const char *spec = getenv("PBX_FFLAG_POKE");
+    if (!spec || !*spec) return;
+    void *anchor = dlsym(handle, "JNI_OnLoad");
+    Dl_info di;
+    if (!anchor || !dladdr(anchor, &di) || !di.dli_fbase) return;
+    unsigned char *base = (unsigned char *)di.dli_fbase;
+    char buf[1024];
+    snprintf(buf, sizeof buf, "%s", spec);
+    for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ","))
+        poke_one_flag(base, tok);
+}
+
+static int contains_nocase(const char *h, const char *n) {
+    for (; *h; h++) {
+        const char *a = h, *b = n;
+        while (*a && *b && ( ( (*a|0x20) == (*b|0x20) ) )) { a++; b++; }
+        if (!*b) return 1;
+    }
+    return 0;
+}
+
+void pbx_debug_dump_cats(void *handle) {
+    const char *flt = getenv("PBX_CAT_FILTER");
+    if (flt && *flt) {
+        void *anchor = dlsym(handle, "JNI_OnLoad");
+        Dl_info di;
+        if (!anchor || !dladdr(anchor, &di) || !di.dli_fbase) return;
+        unsigned char *base = (unsigned char *)di.dli_fbase;
+        static const unsigned long k_ranges[][2] = {
+            {0x64dfe40, 0x69ee000}, {0x69f1040, 0x7ef17a0},
+        };
+        int shown = 0;
+        for (int r = 0; r < 2; r++)
+        for (unsigned long off = k_ranges[r][0]; off + 16 < k_ranges[r][1]; off += 8) {
+            unsigned long np = *(unsigned long *)(base + off);
+            if (np < (unsigned long)base + 0x1000 || np > (unsigned long)base + 0x8000000) continue;
+            const char *nm = (const char *)np;
+            if (nm[0] < 0x20 || nm[0] > 0x7e) continue;
+            size_t n = 0;
+            while (n < 64 && nm[n] >= 0x20 && nm[n] < 0x7f) n++;
+            if (n < 3 || nm[n] != 0) continue;
+            char tmp[80]; memcpy(tmp, nm, n); tmp[n] = 0;
+            if (!contains_nocase(tmp, flt)) continue;
+            fprintf(stderr, "[cat] %#lx name=%s\n", off - 8, tmp);
+            if (++shown > 80) return;
+        }
+        return;
+    }
+    if (!getenv("PBX_DUMP_CATS")) return;
+    void *anchor = dlsym(handle, "JNI_OnLoad");
+    Dl_info di;
+    if (!anchor || !dladdr(anchor, &di) || !di.dli_fbase) return;
+    unsigned char *base = (unsigned char *)di.dli_fbase;
+    unsigned long centre = 0x6aa7e08;
+    for (long off = (long)centre - 0x4000; off <= (long)centre + 0x4000; off += 16) {
+        unsigned char *p = base + off;
+        unsigned short word = *(unsigned short *)p;
+        unsigned long namep = *(unsigned long *)(p + 8);
+        /* Only rows that look like a live descriptor: the u16 holds a small
+         * level in the low byte; +8 points into the module's rodata. */
+        if ((word & 0xff) > 6) continue;
+        if (namep < (unsigned long)base || namep > (unsigned long)base + 0x8000000) continue;
+        const char *nm = (const char *)namep;
+        if (nm[0] < 0x20 || nm[0] > 0x7e) continue;
+        size_t n = 0;
+        while (n < 48 && nm[n] >= 0x20 && nm[n] < 0x7f) n++;
+        if (n < 2) continue;
+        fprintf(stderr, "[cats] %#lx word=%04x name=%.*s\n", off, word, (int)n, nm);
+    }
+}
+
 void pbx_debug_poke(void *handle) {
     const char *spec = getenv("PBX_POKE");
     if (!spec || !*spec) return;

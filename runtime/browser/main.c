@@ -27,6 +27,7 @@
 #include <gtk/gtk.h>
 #include <webkit/webkit.h>
 #include <libsoup/soup.h>
+#include <jsc/jsc.h>
 
 #include <errno.h>
 #include <stdarg.h>
@@ -106,19 +107,188 @@ static void report_cookies(void) {
 
 /* ---- view signals ------------------------------------------------------ */
 
+/* ---- host shim for the page's hybrid bridge ------------------------------ */
+
+/* Roblox web pages talk to a native shell through the "RobloxHybridV2" bundle.
+ * That bundle picks its transport from the user agent: a UA containing both
+ * "hybrid" and "android" makes it use Bridge/Android, which is just
+ *
+ *   window.__globalRobloxAndroidBridge__.executeRoblox(JSON.stringify(
+ *       {moduleID, functionName, params, callbackID}))
+ *
+ * On Android that object is added by the app's WebView (see tk/d in the APK:
+ * addJavascriptInterface(..., "__globalRobloxAndroidBridge__")). We define the
+ * same object here and forward every command to the engine, which is what
+ * WebViewProtocol.signalJavascriptCallback() does with it on device.
+ *
+ * Older/other hybrids do not use the JS bridge at all: they "click" hidden
+ * <input class="navigate-to-feature-callback" id="challenge-completed">. Keep
+ * watching those as a fallback. */
+static WebKitUserContentManager *g_ucm;
+
+static const char *CALLBACK_SHIM =
+    "(function(){"
+    "  function post(m){ try { window.webkit.messageHandlers.pbx.postMessage(m); } catch (e) {} }"
+    "  window.__globalRobloxAndroidBridge__ = {"
+    "    executeRoblox: function(json){ post('bridge:' + json); },"
+    "    postMessage: function(json){ post('bridge:' + json); }"
+    "  };"
+    "  document.addEventListener('callbackInputChanged', function(e){"
+    "    var t = e.target;"
+    "    if (t && t.classList && t.classList.contains('navigate-to-feature-callback'))"
+    "      post('input:' + (t.id || '') + ':' + (t.value || ''));"
+    "  }, true);"
+    "  document.addEventListener('click', function(e){"
+    "    for (var t = e.target; t && t !== document; t = t.parentNode) {"
+    "      if (t.classList && t.classList.contains('navigate-to-feature-callback')) {"
+    "        post('click:' + (t.id || '')); break;"
+    "      }"
+    "    }"
+    "  }, true);"
+    "})();";
+
+static void on_script_message(WebKitUserContentManager *m, JSCValue *value,
+                              gpointer data) {
+    (void)m; (void)data;
+    if (!jsc_value_is_string(value)) return;
+    char *s = jsc_value_to_string(value);
+    fprintf(stderr, "[pbx-browser] page callback %s\n", s ? s : "");
+    if (s) send_line("CALLBACK %s", s);
+    g_free(s);
+}
+
+static void install_callback_shim(WebKitWebView *view) {
+    g_ucm = webkit_web_view_get_user_content_manager(view);
+    webkit_user_content_manager_register_script_message_handler(g_ucm, "pbx", NULL);
+    g_signal_connect(g_ucm, "script-message-received::pbx",
+                     G_CALLBACK(on_script_message), NULL);
+    webkit_user_content_manager_add_script(
+        g_ucm, webkit_user_script_new(CALLBACK_SHIM,
+                                      WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+                                      WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+                                      NULL, NULL));
+}
+
+/* ---- page snapshots (PBX_BROWSER_SNAPSHOT=<dir>) ------------------------ */
+
+/* Pictures of what the page actually shows, one per finished navigation. The
+ * login challenge is a page we cannot script, so screenshots are how we tell
+ * "verifying you're not a bot" from "done" or "failed". */
+static void snapshot_done(GObject *src, GAsyncResult *res, gpointer data) {
+    (void)data;
+    GError *err = NULL;
+    GdkTexture *tex = webkit_web_view_get_snapshot_finish(
+        WEBKIT_WEB_VIEW(src), res, &err);
+    if (!tex) {
+        if (err) {
+            fprintf(stderr, "[pbx-browser] snapshot failed: %s\n", err->message);
+            g_clear_error(&err);
+        }
+        return;
+    }
+    const char *dir = getenv("PBX_BROWSER_SNAPSHOT");
+    static int n;
+    char path[1200];
+    snprintf(path, sizeof path, "%s/page%02d-%lld.png", dir, n++,
+             (long long)(g_get_real_time() / 1000000));
+    gboolean ok = gdk_texture_save_to_png(tex, path);
+    fprintf(stderr, "[pbx-browser] snapshot %s (%s)\n", path, ok ? "ok" : "failed");
+    g_object_unref(tex);
+}
+
+static void snapshot_page(void);
+
+/* ---- page source (PBX_BROWSER_DUMP_DOM=<dir>) --------------------------- */
+
+/* The challenge page's own script says how it reports back (a JS bridge call, a
+ * deep link, a form post). Dumping the DOM at the "done" state is how we read
+ * that contract instead of guessing it. */
+static void dom_done(GObject *src, GAsyncResult *res, gpointer data) {
+    (void)data;
+    GError *err = NULL;
+    JSCValue *v = webkit_web_view_evaluate_javascript_finish(
+        WEBKIT_WEB_VIEW(src), res, &err);
+    if (!v) {
+        if (err) {
+            fprintf(stderr, "[pbx-browser] DOM dump failed: %s\n", err->message);
+            g_clear_error(&err);
+        }
+        return;
+    }
+    if (jsc_value_is_string(v)) {
+        char *s = jsc_value_to_string(v);
+        const char *dir = getenv("PBX_BROWSER_DUMP_DOM");
+        static int n;
+        char path[1200];
+        snprintf(path, sizeof path, "%s/dom%02d.html", dir, n++);
+        FILE *f = fopen(path, "wb");
+        if (f) {
+            fwrite(s, 1, strlen(s), f);
+            fclose(f);
+            fprintf(stderr, "[pbx-browser] DOM %s (%zuB)\n", path, strlen(s));
+        }
+        g_free(s);
+    }
+    g_object_unref(v);
+}
+
+static void dump_dom(void) {
+    const char *dir = getenv("PBX_BROWSER_DUMP_DOM");
+    if (!dir || !*dir) return;
+    webkit_web_view_evaluate_javascript(
+        WEBKIT_WEB_VIEW(g_view), "document.documentElement.outerHTML", -1,
+        NULL, NULL, NULL, dom_done, NULL);
+}
+
+/* The challenge page finishes loading long before its proof-of-work does, so
+ * take a second look a few seconds later (it is the state that matters). */
+static gboolean snapshot_later(gpointer data) {
+    (void)data;
+    snapshot_page();
+    dump_dom();
+    return G_SOURCE_REMOVE;
+}
+
+static void snapshot_page(void) {
+    const char *dir = getenv("PBX_BROWSER_SNAPSHOT");
+    if (!dir || !*dir) return;
+    webkit_web_view_get_snapshot(WEBKIT_WEB_VIEW(g_view),
+                                 WEBKIT_SNAPSHOT_REGION_VISIBLE,
+                                 WEBKIT_SNAPSHOT_OPTIONS_NONE, NULL,
+                                 snapshot_done, NULL);
+}
+
 static void on_load_changed(WebKitWebView *view, WebKitLoadEvent ev, gpointer data) {
     (void)data;
+    const char *uri = webkit_web_view_get_uri(view);
+    const char *tag = ev == WEBKIT_LOAD_STARTED ? "start" :
+                      ev == WEBKIT_LOAD_REDIRECTED ? "redirect" :
+                      ev == WEBKIT_LOAD_COMMITTED ? "commit" : "finish";
+    fprintf(stderr, "[pbx-browser] %s %s\n", tag, uri ? uri : "");
     if (ev == WEBKIT_LOAD_FINISHED) {
-        const char *uri = webkit_web_view_get_uri(view);
         send_line("NAV %s", uri ? uri : "");
         report_cookies();
+        snapshot_page();
+        g_timeout_add_seconds(4, snapshot_later, NULL);
     }
+}
+
+static gboolean on_load_failed(WebKitWebView *view, WebKitLoadEvent ev,
+                               const char *uri, GError *error, gpointer data) {
+    (void)view; (void)ev; (void)data;
+    fprintf(stderr, "[pbx-browser] failed %s: %s\n", uri ? uri : "", error->message);
+    return FALSE;
 }
 
 static void on_uri_changed(GObject *obj, GParamSpec *ps, gpointer data) {
     (void)obj; (void)ps; (void)data;
+    static char last[4096];
     const char *uri = webkit_web_view_get_uri(WEBKIT_WEB_VIEW(g_view));
-    if (uri && *uri) send_line("NAV %s", uri);
+    if (!uri || !*uri || g_strcmp0(uri, last) == 0) return;
+    snprintf(last, sizeof last, "%s", uri);
+    send_line("NAV %s", uri);
+    dump_dom();
+    snapshot_page();
 }
 
 static gboolean on_decide_policy(WebKitWebView *view, WebKitPolicyDecision *dec,
@@ -164,27 +334,35 @@ static gboolean on_close_request(GtkWindow *win, gpointer data) {
 
 /* ---- loader -> browser -------------------------------------------------- */
 
+/* The channel is binary (WebKit's own fds share this process), so read raw
+ * bytes and split lines here rather than relying on g_io_channel_read_line. */
 static gboolean on_socket_input(GIOChannel *ch, GIOCondition cond, gpointer data) {
-    (void)data;
+    (void)ch; (void)data;
+    static char buf[8192];
+    static size_t used;
+
     if (cond & (G_IO_HUP | G_IO_ERR)) {
-        gtk_window_destroy(GTK_WINDOW(g_window));
+        if (g_window) gtk_window_destroy(GTK_WINDOW(g_window));
         return FALSE;
     }
-    gchar *line = NULL;
-    gsize len = 0;
-    GError *err = NULL;
-    while (g_io_channel_read_line(ch, &line, &len, NULL, &err) == G_IO_STATUS_NORMAL) {
-        if (line) {
-            g_strchomp(line);
-            if (g_str_has_prefix(line, "NAV ") && g_view)
-                webkit_web_view_load_uri(WEBKIT_WEB_VIEW(g_view), line + 4);
-            else if (g_strcmp0(line, "CLOSE") == 0)
-                gtk_window_destroy(GTK_WINDOW(g_window));
-            g_free(line);
-            line = NULL;
-        }
+    ssize_t n = read(g_fd, buf + used, sizeof buf - used - 1);
+    if (n <= 0) return TRUE;
+    used += (size_t)n;
+    buf[used] = 0;
+    char *start = buf;
+    for (char *nl; (nl = strchr(start, '\n')) != NULL;) {
+        *nl = 0;
+        if (g_str_has_prefix(start, "NAV ") && g_view)
+            webkit_web_view_load_uri(WEBKIT_WEB_VIEW(g_view), start + 4);
+        else if (g_str_has_prefix(start, "JS ") && g_view)
+            webkit_web_view_evaluate_javascript(WEBKIT_WEB_VIEW(g_view), start + 3,
+                                                -1, NULL, NULL, NULL, NULL, NULL);
+        else if (g_strcmp0(start, "CLOSE") == 0 && g_window)
+            gtk_window_close(GTK_WINDOW(g_window));
+        start = nl + 1;
     }
-    if (err) g_clear_error(&err);
+    used = strlen(start);
+    if (start != buf) memmove(buf, start, used + 1);
     return TRUE;
 }
 
@@ -196,12 +374,26 @@ static void activate(GtkApplication *app, gpointer data) {
     g_signal_connect(g_window, "close-request", G_CALLBACK(on_close_request), NULL);
 
     g_view = webkit_web_view_new();
-    webkit_web_view_set_settings(
-        WEBKIT_WEB_VIEW(g_view),
-        webkit_settings_new_with_settings("enable-developer-extras", TRUE,
-                                          "javascript-can-open-windows-automatically",
-                                          TRUE, NULL));
+    install_callback_shim(WEBKIT_WEB_VIEW(g_view));
+    WebKitSettings *settings = webkit_settings_new_with_settings(
+        "enable-developer-extras", TRUE,
+        "javascript-can-open-windows-automatically", TRUE, NULL);
+    /* The RobloxHybridV2 bundle attached to the login/challenge pages picks its
+     * transport from the user agent: it only defines window.Roblox.Hybrid when
+     * the UA contains "hybrid" and "android". Without that the challenge page
+     * has no way to report completion (it falls back to hidden inputs that the
+     * app's Java WebView client - not the page - is supposed to read). */
+    const char *ua = getenv("PBX_BROWSER_UA");
+    if (!ua || !*ua)
+        ua = "Mozilla/5.0 (2048MB; 900x600; 900x600; 320x320; PenguinBlox; "
+             "Roblox/Android/2.742.1059; Phone) Phone (KHTML, like Gecko)  "
+             "ROBLOX Android App Android 13 2.742.1059 Hybrid()  "
+             "2.742.1059 RobloxApp/2.742.1059 (Android 13; 2.742.1059)";
+    webkit_settings_set_user_agent(settings, ua);
+    webkit_web_view_set_settings(WEBKIT_WEB_VIEW(g_view), settings);
+    g_object_unref(settings);
     g_signal_connect(g_view, "load-changed", G_CALLBACK(on_load_changed), NULL);
+    g_signal_connect(g_view, "load-failed", G_CALLBACK(on_load_failed), NULL);
     g_signal_connect(g_view, "notify::uri", G_CALLBACK(on_uri_changed), NULL);
     g_signal_connect(g_view, "decide-policy", G_CALLBACK(on_decide_policy), NULL);
     g_signal_connect(g_view, "create", G_CALLBACK(on_create), NULL);

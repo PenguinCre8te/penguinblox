@@ -40,14 +40,17 @@
  *
  * Nothing here patches libroblox; we only drive its public JNI entry points.
  */
+#define _GNU_SOURCE
 #include "fake_jvm.h"
 #include "browser.h"
 
 #include <dlfcn.h>
+#include <link.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 
 #define WL(...) fprintf(stderr, "[webview] " __VA_ARGS__)
 
@@ -74,6 +77,54 @@ static char *g_close_handle_id; /* getHandleWindowCloseId()  */
  * own threads, so the close report has to reuse the same handles. */
 static JNIEnv *g_env;
 static jobject g_bus;
+static NoArgVoidFn g_init_android;
+static int g_late_inited;
+static void (*g_sig_fn)(JNIEnv *, jclass, jstring);
+static volatile unsigned char *g_flag_a, *g_flag_b;
+static unsigned char *g_base;
+
+/* Handle on RBX::Subsystem<RBX::IWebViewProtocol> (see pbx_keep_protocol). */
+static void *g_protocol_handle;
+
+/* Call `fn` with the AAPCS64 indirect-result register (x8) pointing at `sret`.
+ * The engine's subsystem getter returns a handle through x8, not x0. */
+static void pbx_call_sret(void *sret, void (*fn)(void)) {
+#if defined(__aarch64__)
+    register void *a0 __asm__("x0") = sret;
+    register void *a1 __asm__("x1") = (void *)fn;
+    __asm__ volatile(
+        "stp x29, x30, [sp, #-16]!\n"
+        "mov x29, sp\n"
+        "mov x8, x0\n"
+        "mov x9, x1\n"
+        "blr x9\n"
+        "ldp x29, x30, [sp], #16\n"
+        : "+r"(a0), "+r"(a1)
+        :
+        : "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+          "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
+#else
+    (void)sret;
+    (void)fn;
+#endif
+}
+
+/* initializeAndroidWebViewProtocol() gets a Subsystem<IWebViewProtocol> handle,
+ * fills in the platform object on the WebViewProtocolCore that the subsystem
+ * creates lazily, and then releases the handle again. The subsystem only keeps
+ * its instance while a handle is alive, so the core - and with it the
+ * WebView.handleJavascriptCallback / handleWindowClose bus subscriptions it made
+ * in its constructor - is destroyed before the call returns. The app shell's
+ * Lua never learns that the challenge finished and stays on its blank overlay.
+ *
+ * In the Android client some Java object keeps the handle; we have no Java, so
+ * grab one here and never release it. That keeps the core (and its platform)
+ * alive for the lifetime of the process. */
+static void pbx_keep_protocol(void) {
+    if (g_protocol_handle || !g_base) return;
+    pbx_call_sret(&g_protocol_handle, (void (*)(void))(g_base + 0x235be7c));
+    WL("holding Subsystem<IWebViewProtocol> handle %p\n", g_protocol_handle);
+}
 
 /* ------------------------------------------------------------------ */
 /* tiny JSON reader: the bus payloads are engine-produced, and all we  */
@@ -238,6 +289,15 @@ static void handle_window_message(const char *json) {
     free(url);
 }
 
+/* Debug subscription: log every message published on an id (PBX_TRACE_BUS).
+ * Used to check that a platform call really lands on the engine bus. */
+static void impl_trace_run(JNIEnv *env, jobject self, const jvalue *a) {
+    (void)env; (void)self;
+    char *json = pbx_jstring_dup((jstring)a[0].l);
+    WL("trace: %.400s\n", json ? json : "");
+    free(json);
+}
+
 static void impl_raw_run(JNIEnv *env, jobject self, const jvalue *a) {
     (void)env;
     (void)self;
@@ -247,6 +307,228 @@ static void impl_raw_run(JNIEnv *env, jobject self, const jvalue *a) {
         handle_window_message(json);
         free(json);
     }
+}
+
+/* ---- BrowserService memstorage channel ---------------------------------- */
+
+/* The universal app's in-app browser talks to the shell through MemStorage
+ * keys rather than the WebView protocol:
+ *
+ *   Java -> engine   fire("BrowserService.JavaScriptCallback", <bridge JSON>)
+ *   engine -> Java   bind("BrowserService.ExecuteJavaScript", cb)
+ *
+ * The Java side does exactly this in ii/a (the RBHybridWebView subclass the
+ * app uses for browser pages). The second half is how the engine answers a
+ * page's callback: it hands us the
+ *
+ *   Roblox.Hybrid.Bridge.nativeCallback('<id>', <status>, <params>)
+ *
+ * snippet, which has to be evaluated inside the page. */
+typedef void (*MemFireFn)(JNIEnv *, jclass, jstring, jstring);
+typedef jobject (*MemBindFn)(JNIEnv *, jclass, jstring, jobject);
+
+static MemFireFn g_mem_fire;
+static MemBindFn g_mem_bind;
+static jobject g_mem_cb;
+
+static void impl_mem_onitem(JNIEnv *env, jobject self, const jvalue *a) {
+    (void)self;
+    char *js = pbx_jstring_dup((jstring)a[0].l);
+    (void)env;
+    if (js && *js) {
+        WL("executeJavaScript: %.300s\n", js);
+        pbx_browser_eval(js);
+    }
+    free(js);
+}
+
+/* The Java side calls initializeAndroidWebViewProtocol() from the
+ * WebViewProtocol constructor. We do the same at boot (the is-available
+ * provider is needed from the start) and repeat it on the first app
+ * notification: the platform object lives on the core we keep alive, so the
+ * second call is a no-op, but it preserves the Android ordering for anything
+ * that is only wired once the DataModel exists. */
+void pbx_webview_late_init(void) {
+    if (g_late_inited || !g_init_android || !g_env) return;
+    g_late_inited = 1;
+    jobject proto = (jobject)pbx_obj_new("com/roblox/protocols/webview/WebViewProtocol");
+    g_init_android(g_env, (jclass)proto);
+    WL("initializeAndroidWebViewProtocol (late, DataModel up) ok\n");
+    if ((*g_env)->ExceptionCheck(g_env)) {
+        WL("exception in late webview init\n");
+        (*g_env)->ExceptionClear(g_env);
+    }
+}
+
+/* Fallback route, selected with PBX_JS_ROUTE=dms: clear the two FFlag bytes
+ * that pick the message bus for the duration of one call, so
+ * signalJavascriptCallback() hands the string to DataModelServices instead.
+ * The bus route is the one Android uses and the one that works now that the
+ * WebViewProtocolCore is kept alive, so this is only a debugging aid. */
+static void signal_via_datamodel(const char *json) {
+    if (!g_sig_fn || !g_flag_a || !g_flag_b || !g_env || !json || !*json) return;
+    if (getenv("PBX_TRACE_JS") && g_base) {
+        void *(*get_dms)(int) = (void *(*)(int))(g_base + 0x237df6c);
+        unsigned char *p = (unsigned char *)get_dms(4);
+        WL("datamodel-services=%p +8=%p +16=%p +24=%p\n", (void *)p,
+           p ? *(void **)(p + 8) : NULL, p ? *(void **)(p + 16) : NULL,
+           p ? *(void **)(p + 24) : NULL);
+    }
+    unsigned char a = *g_flag_a, b = *g_flag_b;
+    *g_flag_a = 0;
+    *g_flag_b = 0;
+    jclass cls = (jclass)pbx_obj_new("com/roblox/protocols/webview/WebViewProtocol");
+    g_sig_fn(g_env, cls, (jstring)pbx_obj_new_string(json));
+    *g_flag_a = a;
+    *g_flag_b = b;
+    if ((*g_env)->ExceptionCheck(g_env)) {
+        WL("exception in signalJavascriptCallback (datamodel)\n");
+        (*g_env)->ExceptionClear(g_env);
+    }
+}
+
+/* Debug probe: fire a fixed payload at a fixed time so each channel can be
+ * tested without a real page. SPEC is "mem:<json>", "bus:<json>" (bus publish
+ * of {"command": <json>}, exactly what the native builds) or "dms:<json>"
+ * (DataModelServices route). PBX_JS_PROBE_AT=<seconds> defaults to 13. */
+void pbx_webview_probe_tick(void) {
+    static int done;
+    static double t0;
+    if (done) return;
+    const char *spec = getenv("PBX_JS_PROBE");
+    if (!spec || !*spec) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    double now = (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+    const char *ats = getenv("PBX_JS_PROBE_AT");
+    double at = ats && *ats ? atof(ats) : 13.0;
+    if (t0 == 0) t0 = now;
+    if (now - t0 < at) return;
+    done = 1;
+    const char *colon = strchr(spec, ':');
+    if (!colon) { WL("probe: no mode:<json>\n"); return; }
+    const char *json = colon + 1;
+    if (!strncmp(spec, "mem:", 4)) {
+        WL("probe mem fire\n");
+        pbx_webview_js_callback(json);
+    } else if (!strncmp(spec, "dms:", 4)) {
+        WL("probe datamodel\n");
+        signal_via_datamodel(json);
+    } else if (!strncmp(spec, "self:", 5) && g_mem_bind && g_mem_fire && g_env) {
+        /* Loopback: bind and fire the same key. If this does not echo back,
+         * MemStorage.fire itself is going somewhere else (different service or
+         * DataModel) and no delivery channel can work. */
+        jclass cls = (jclass)pbx_obj_new("com/roblox/engine/jni/memstorage/MemStorage");
+        jobject cb = (jobject)pbx_obj_new("com/roblox/engine/jni/memstorage/Callback");
+        jstring key = (jstring)pbx_obj_new_string("PBXProbe.Channel");
+        WL("probe self bind\n");
+        jobject conn = g_mem_bind(g_env, cls, key, cb);
+        WL("probe self bound conn=%p\n", (void *)conn);
+        WL("probe self fire\n");
+        g_mem_fire(g_env, cls, key, (jstring)pbx_obj_new_string(json));
+        if ((*g_env)->ExceptionCheck(g_env)) {
+            WL("exception in probe self fire\n");
+            (*g_env)->ExceptionClear(g_env);
+        }
+    } else if (!strncmp(spec, "all:", 4)) {
+        WL("probe all (mem+dms+bus)\n");
+        pbx_webview_js_callback(json);
+        const char *cl = strchr(spec, ':');
+        (void)cl;
+        if (g_publish_raw && g_bus && g_env) {
+            jstring p = (jstring)pbx_obj_new_string(g_protocol);
+            jstring m = (jstring)pbx_obj_new_string("handleJavascriptCallback");
+            jstring mid = g_get_message_id ? g_get_message_id(g_env, (jclass)g_bus, p, m) : NULL;
+            if (mid) {
+                size_t n = strlen(json) + 16;
+                char *wrapped = malloc(n);
+                if (wrapped) {
+                    snprintf(wrapped, n, "{\"command\":%s}", json);
+                    g_publish_raw(g_env, g_bus, mid, (jstring)pbx_obj_new_string(wrapped));
+                    WL("probe bus published %.200s\n", wrapped);
+                    free(wrapped);
+                }
+            }
+        }
+    } else if (!strncmp(spec, "sig:", 4) && g_sig_fn && g_env) {
+        /* The real native entry point with the shipped flags: this is the
+         * branch the Android Java layer takes. Whether our own trace
+         * subscription on WebView.handleJavascriptCallback sees anything
+         * decides if the native publish works at all. */
+        WL("probe native signal (flags a=%d b=%d)\n", g_flag_a ? *g_flag_a : -1,
+           g_flag_b ? *g_flag_b : -1);
+        jclass cls = (jclass)pbx_obj_new("com/roblox/protocols/webview/WebViewProtocol");
+        g_sig_fn(g_env, cls, (jstring)pbx_obj_new_string(json));
+        if ((*g_env)->ExceptionCheck(g_env)) {
+            WL("exception in probe native signal\n");
+            (*g_env)->ExceptionClear(g_env);
+        }
+        WL("probe native signal returned\n");
+    } else if (!strncmp(spec, "bus:", 4) && g_publish_raw && g_bus && g_env) {
+        WL("probe bus publish\n");
+        jstring p = (jstring)pbx_obj_new_string(g_protocol);
+        jstring m = (jstring)pbx_obj_new_string("handleJavascriptCallback");
+        jstring mid = g_get_message_id ? g_get_message_id(g_env, (jclass)g_bus, p, m) : NULL;
+        if (!mid) { WL("probe: no message id\n"); return; }
+        size_t n = strlen(json) + 16;
+        char *wrapped = malloc(n);
+        if (wrapped) {
+            snprintf(wrapped, n, "{\"command\":%s}", json);
+            g_publish_raw(g_env, g_bus, mid, (jstring)pbx_obj_new_string(wrapped));
+            WL("probe bus published %.200s\n", wrapped);
+            free(wrapped);
+        }
+        if ((*g_env)->ExceptionCheck(g_env)) {
+            WL("exception in probe bus publish\n");
+            (*g_env)->ExceptionClear(g_env);
+        }
+    } else {
+        WL("probe: unknown mode\n");
+    }
+}
+
+/* A page callback takes the same route the Android Java layer uses:
+ *
+ *     WebViewProtocol.u(json) -> native signalJavascriptCallback(json)
+ *
+ * which (with the shipped FFlag bytes) publishes {"command": <json>} on
+ * WebView.handleJavascriptCallback. The engine's WebViewProtocolCore subscribes
+ * to that id; keeping a Subsystem<IWebViewProtocol> handle alive (see
+ * pbx_keep_protocol) is what makes the delivery reach it. PBX_JS_ROUTE can pin
+ * an older channel for debugging: bus (default), dms, mem or all. */
+void pbx_webview_js_callback(const char *json) {
+    if (!g_env || !json || !*json) {
+        WL("no JS callback channel for %.120s\n", "?");
+        return;
+    }
+    const char *route = getenv("PBX_JS_ROUTE");
+    if (!route || !*route) route = "bus";
+
+    int bus = !strcmp(route, "bus") || !strcmp(route, "all");
+    int mem = !strcmp(route, "mem") || !strcmp(route, "all");
+    int dms = !strcmp(route, "dms") || !strcmp(route, "all");
+
+    if (bus && g_sig_fn) {
+        jclass cls = (jclass)pbx_obj_new("com/roblox/protocols/webview/WebViewProtocol");
+        g_sig_fn(g_env, cls, (jstring)pbx_obj_new_string(json));
+        if ((*g_env)->ExceptionCheck(g_env)) {
+            WL("exception in signalJavascriptCallback (bus)\n");
+            (*g_env)->ExceptionClear(g_env);
+        }
+        WL("published WebView.handleJavascriptCallback\n");
+    }
+    if (mem && g_mem_fire) {
+        jclass cls = (jclass)pbx_obj_new("com/roblox/engine/jni/memstorage/MemStorage");
+        jstring k = (jstring)pbx_obj_new_string("BrowserService.JavaScriptCallback");
+        jstring v = (jstring)pbx_obj_new_string(json);
+        g_mem_fire(g_env, cls, k, v);
+        if ((*g_env)->ExceptionCheck(g_env)) {
+            WL("exception in MemStorage.fire\n");
+            (*g_env)->ExceptionClear(g_env);
+        }
+        WL("fired BrowserService.JavaScriptCallback\n");
+    }
+    if (dms) signal_via_datamodel(json);
 }
 
 /* The engine asks "is a webview available?" through a request handler and
@@ -297,6 +579,28 @@ static void subscribe(JNIEnv *env, jobject bus, const char *proto, const char *m
 void pbx_webview_init(void *handle) {
     if (!handle) return;
     pbx_browser_attach_engine(handle);
+
+    /* WebViewProtocol.signalJavascriptCallback() has two implementations,
+     * selected by two FFlag bytes baked into this build (true by default):
+     * with either set it publishes {"command": <json>} on the message bus
+     * (WebView.handleJavascriptCallback); with both clear it submits the
+     * callback straight to the DataModel/WebViewService. Leave them alone: the
+     * bus is what Android uses, and the subscriber (WebViewProtocolCore) is
+     * kept alive below. PBX_JS_ROUTE=dms drives the other route explicitly. */
+    {
+        struct link_map *lm = NULL;
+        g_sig_fn = (void (*)(JNIEnv *, jclass, jstring))dlsym(
+            handle,
+            "Java_com_roblox_protocols_webview_WebViewProtocol_signalJavascriptCallback");
+        if (dlinfo(handle, RTLD_DI_LINKMAP, &lm) == 0 && lm) {
+            unsigned char *base = (unsigned char *)lm->l_addr;
+            g_base = base;
+            g_flag_a = base + 0x6c638a8;
+            g_flag_b = base + 0x6c638e0;
+            WL("webview flags present (a=%d b=%d)\n",
+               (int)*g_flag_a, (int)*g_flag_b);
+        }
+    }
     if (getenv("PBX_WEBVIEW") && strcmp(getenv("PBX_WEBVIEW"), "off") == 0) {
         WL("disabled (PBX_WEBVIEW=off)\n");
         return;
@@ -317,6 +621,12 @@ void pbx_webview_init(void *handle) {
          "(Ljava/lang/String;)Ljava/lang/String;", PBXRET_OBJ, (void *)impl_request_run},
         {"com/roblox/universalapp/messagebus/RequestHandlerRaw", "run",
          "(Ljava/lang/String;)Ljava/lang/String;", PBXRET_OBJ, (void *)impl_request_run},
+        {"com/roblox/engine/jni/memstorage/Callback", "onItemSet",
+         "(Ljava/lang/String;)V", PBXRET_VOID, (void *)impl_mem_onitem},
+        {"com/roblox/universalapp/messagebus/RawCallback", "runTrace",
+         "(Ljava/lang/String;)V", PBXRET_VOID, (void *)impl_trace_run},
+        {"pbx/TraceCallback", "run",
+         "(Ljava/lang/String;)V", PBXRET_VOID, (void *)impl_trace_run},
     };
     for (size_t i = 0; i < sizeof impls / sizeof impls[0]; i++)
         pbx_jni_register(&impls[i]);
@@ -340,6 +650,10 @@ void pbx_webview_init(void *handle) {
         handle, "Java_com_roblox_universalapp_messagebus_MessageBus_setRequestHandlerRaw");
     g_publish_raw = (PublishRawFn)dlsym(
         handle, "Java_com_roblox_universalapp_messagebus_MessageBus_publishRaw");
+    g_mem_fire = (MemFireFn)dlsym(
+        handle, "Java_com_roblox_engine_jni_memstorage_MemStorage_fire");
+    g_mem_bind = (MemBindFn)dlsym(
+        handle, "Java_com_roblox_engine_jni_memstorage_MemStorage_bind");
 
     if (!get_name || !get_open || !g_get_message_id || !g_do_subscribe_raw) {
         WL("protocol natives unavailable; platform disabled\n");
@@ -375,6 +689,21 @@ void pbx_webview_init(void *handle) {
     g_bus = bus;
     g_env = env;
 
+    /* Engine -> page: the app's browser pages bind this key and evaluate what
+     * they get (normally the nativeCallback(...) snippet that answers a JS
+     * bridge command). */
+    if (g_mem_bind) {
+        jobject cb = (jobject)pbx_obj_new("com/roblox/engine/jni/memstorage/Callback");
+        jobject memcls = (jobject)pbx_obj_new("com/roblox/engine/jni/memstorage/MemStorage");
+        jobject conn = g_mem_bind(
+            env, (jclass)memcls,
+            (jstring)pbx_obj_new_string("BrowserService.ExecuteJavaScript"), cb);
+        g_mem_cb = cb;
+        WL("bound BrowserService.ExecuteJavaScript (conn=%p)\n", (void *)conn);
+    } else {
+        WL("MemStorage.bind unavailable; page callbacks have no answer path\n");
+    }
+
     if (g_set_request_handler_raw && g_is_available_id) {
         g_set_request_handler_raw(env, bus, (jstring)pbx_obj_new_string(g_protocol),
                                   (jstring)pbx_obj_new_string(g_is_available_id), req_cb);
@@ -384,6 +713,23 @@ void pbx_webview_init(void *handle) {
     subscribe(env, bus, g_protocol, g_open_id, raw_cb, &open_key);
     subscribe(env, bus, g_protocol, g_mutate_id, raw_cb, NULL);
     subscribe(env, bus, g_protocol, g_close_id, raw_cb, NULL);
+
+    /* PBX_TRACE_BUS=1: prove that engine->platform and platform->engine
+     * messages really land, including the JS callback channel. */
+    if (getenv("PBX_TRACE_BUS")) {
+        jobject tr = (jobject)pbx_obj_new("pbx/TraceCallback");
+        if (g_get_message_id) {
+            jstring p = (jstring)pbx_obj_new_string(g_protocol);
+            jstring m = (jstring)pbx_obj_new_string("handleJavascriptCallback");
+            jstring mid = g_get_message_id(env, (jclass)bus, p, m);
+            if (mid) {
+                char *k = pbx_jstring_dup(mid);
+                WL("tracing %s\n", k ? k : "?");
+                free(k);
+                g_do_subscribe_raw(env, bus, mid, tr, JNI_FALSE);
+            }
+        }
+    }
 
     /* Self-test: publish an open-window message on the same key the engine would
      * use and see whether our own subscription receives it. This separates "the
@@ -398,6 +744,11 @@ void pbx_webview_init(void *handle) {
         g_publish_raw(env, bus, open_key, (jstring)pbx_obj_new_string(payload));
     }
 
+    g_init_android = init_android;
+    /* Hold a subsystem handle *before* the init call: it makes the getter
+     * return the instance the init fills in instead of constructing (and then
+     * dropping) a throwaway one. */
+    pbx_keep_protocol();
     if (init_android) {
         init_android(env, proto);
         WL("initializeAndroidWebViewProtocol ok\n");

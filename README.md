@@ -554,6 +554,15 @@ A run that opens the server list looks like this on stderr:
 | `PBX_BROWSER_BIN` | path to the helper (default: `pbx-browser` next to the loader) |
 | `PBX_WEBVIEW_SELFTEST` | publish a synthetic `openWindow` at boot to prove the subscription key round-trips |
 | `PBX_WEBVIEW_KEEP` | do **not** report the window closed — leaves the engine's blank overlay up (debugging) |
+| `PBX_JS_ROUTE` | page→engine callback channel: `bus` (default, what Android does), `dms`, `mem`, `all` |
+| `PBX_TRACE_BUS` | log every message the engine publishes/consumes on the WebView bus |
+
+The challenge callback needs one wire the loader must hold up: the engine's
+`WebViewProtocolCore` (the subscriber of `WebView.handleJavascriptCallback`) is
+owned by `Subsystem<IWebViewProtocol>`, and `initializeAndroidWebViewProtocol()`
+drops its handle as soon as it returns. `pbx_keep_protocol()` grabs a handle of
+its own for the process lifetime, so the core (and its `handleWindowClose`
+subscription) stays alive and the shell actually retries the login.
 
 The helper is optional at build time: if GTK4/WebKitGTK 6.0 development files
 are missing, CMake skips `pbx-browser` and the loader falls back to `xdg-open`

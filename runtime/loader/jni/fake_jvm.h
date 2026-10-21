@@ -159,6 +159,8 @@ void pbx_app_params_register(void);
 /* fast-flag glue: notify the engine its flag system is ready (flags.c) */
 void pbx_flags_mark_loaded(void *handle);
 void pbx_debug_poke(void *handle);
+void pbx_debug_dump_cats(void *handle);
+void pbx_debug_poke_flag(void *handle);
 
 /* Java-side platform for the engine's WebView message-bus protocol
  * (webview.c) - server list, purchases and other in-app browser pages. */
@@ -172,6 +174,16 @@ void pbx_webview_open(const char *url);
 /* Tell the engine the page is finished (WebViewProtocol's window-closed
  * message). Deferred until the embedded browser window closes. */
 void pbx_webview_report_closed(void);
+
+/* Deliver a JavaScript bridge command (the JSON the page handed to the
+ * Android hybrid bridge) to the engine, through the channel the app's browser
+ * pages listen on. Must run on the loader's main thread. */
+void pbx_webview_js_callback(const char *json);
+void pbx_webview_probe_tick(void);
+
+/* Re-run the WebView platform handshake now that the DataModel exists (the app
+ * calls it from the WebViewProtocol constructor, which happens after boot). */
+void pbx_webview_late_init(void);
 
 /* Device profile (app_bridge.c): PBX_PLATFORM=desktop|mobile. The engine asks
  * the platform whether it is a touch device; that answer is what makes the
