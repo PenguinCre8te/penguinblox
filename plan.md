@@ -362,7 +362,7 @@ use `PT_DYNAMIC`, not sections.
    subsurface, JS↔native bridge, cookies shared both ways). The external path is
    the smallest first step the plan called for.
 
-**P10 — desktop UI: device profile, desktop controls, keyboard — in progress**
+**P10 — desktop UI: device profile, desktop controls, keyboard — done**
  1. The universal client renders a *phone* UI (bottom tab bar, touch
     affordances) because the platform answers say so. Nothing in
     `GlobalBasicSettings_13.xml` (that is `UserGameSettings` — camera/controls)
