@@ -131,6 +131,20 @@ int pbx_join_field_int(PbxFieldId *f, jint *out);
 int pbx_join_field_bool(PbxFieldId *f, jboolean *out);
 int pbx_join_armed(void);
 int pbx_join_start(void *handle);
+
+/* A join request parsed from a `roblox://experiences/start?...` deep link
+ * (the in-app browser's server-list Join). The loader starts the game as soon
+ * as the page hands one over. */
+typedef struct PbxJoinRequest {
+    long place_id;
+    long universe_id;
+    char game_instance_id[128];
+    char join_attempt_id[128];
+    char join_attempt_origin[64];
+    char launch_data[256];
+} PbxJoinRequest;
+
+int pbx_join_start_request(void *handle, const PbxJoinRequest *req);
 void pbx_join_register(void);
 jobject pbx_app_surface(void);
 
@@ -155,6 +169,11 @@ void pbx_jni_note_unimpl(void);
 
 /* app-bridge / activity Java API (impls registered in app_bridge.c) */
 void pbx_app_params_register(void);
+
+/* Session cookies for a URL: the seeded .ROBLOSECURITY / PBX_COOKIES list plus
+ * the browser tracker id (bootstrap.c). Returns a malloc'd "k=v; k2=v2" list
+ * or NULL; the caller must not log or keep it longer than needed. */
+char *pbx_session_cookies(void);
 
 /* fast-flag glue: notify the engine its flag system is ready (flags.c) */
 void pbx_flags_mark_loaded(void *handle);

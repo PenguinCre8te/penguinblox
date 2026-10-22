@@ -46,6 +46,87 @@ static void poll_shot_request(void) {
     shot_request();
 }
 
+/* `./pbx type TEXT`: synthetic typing into the focused TextBox. */
+static void poll_type_request(void) {
+    static char req[4200];
+    static int inited;
+    if (!inited) {
+        inited = 1;
+        const char *base = getenv("PBX_DUMP_FRAME");
+        if (base && *base) snprintf(req, sizeof req, "%s.type", base);
+    }
+    if (!req[0]) return;
+    FILE *f = fopen(req, "r");
+    if (!f) return;
+    char text[512];
+    size_t n = fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    unlink(req);
+    text[n] = 0;
+    while (n && (text[n - 1] == '\n' || text[n - 1] == '\r')) text[--n] = 0;
+    if (n) pbx_input_type(text);
+}
+
+/* `./pbx wheel DY`: scroll request. */
+static void poll_wheel_request(void) {
+    static char req[4200];
+    static int inited;
+    if (!inited) {
+        inited = 1;
+        const char *base = getenv("PBX_DUMP_FRAME");
+        if (base && *base) snprintf(req, sizeof req, "%s.wheel", base);
+    }
+    if (!req[0]) return;
+    FILE *f = fopen(req, "r");
+    if (!f) return;
+    float d = 0;
+    int n = fscanf(f, "%f", &d);
+    fclose(f);
+    unlink(req);
+    if (n == 1) pbx_input_wheel(d);
+}
+
+/* `./pbx tap X,Y`: the CLI drops a request file; the next loop iteration
+ * injects the click (the same path PBX_AUTO_TAP uses, but on demand). */
+static void poll_tap_request(void) {
+    static char req[4200];
+    static int inited;
+    if (!inited) {
+        inited = 1;
+        const char *base = getenv("PBX_DUMP_FRAME");
+        if (base && *base) snprintf(req, sizeof req, "%s.tap", base);
+    }
+    if (!req[0]) return;
+    FILE *f = fopen(req, "r");
+    if (!f) return;
+    float x = 0, y = 0;
+    int n = fscanf(f, "%f,%f", &x, &y);
+    fclose(f);
+    unlink(req);
+    if (n == 2) pbx_input_click(x, y);
+}
+
+/* `./pbx eval JS`: run a snippet in the embedded page (debug aid). */
+static void poll_js_request(void) {
+    static char req[4200];
+    static int inited;
+    if (!inited) {
+        inited = 1;
+        const char *base = getenv("PBX_DUMP_FRAME");
+        if (base && *base) snprintf(req, sizeof req, "%s.js", base);
+    }
+    if (!req[0]) return;
+    FILE *f = fopen(req, "r");
+    if (!f) return;
+    static char text[16384];
+    size_t n = fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    unlink(req);
+    text[n] = 0;
+    while (n && (text[n - 1] == '\n' || text[n - 1] == '\r')) text[--n] = 0;
+    if (n) pbx_browser_eval(text);
+}
+
 static void on_fatal(int sig) {
     void *frames[64];
     int n = backtrace(frames, 64);
@@ -257,6 +338,13 @@ int main(int argc, char **argv) {
         }
         pbx_input_auto_tap_tick((int)tick);
         pbx_browser_tick();
+        {
+            /* Server-list Join in the embedded browser: the page emits a
+             * roblox:// deep link; start the game the same way the Java shell
+             * would when the user presses Join. */
+            PbxJoinRequest jr;
+            if (pbx_browser_take_join(&jr)) pbx_join_start_request(handle, &jr);
+        }
         pbx_webview_probe_tick();
         /* `./pbx shot`: make the shell repaint so the next swap can be
          * captured — a pointer nudge each loop, plus one surface re-issue in
@@ -264,6 +352,10 @@ int main(int argc, char **argv) {
         {
             static int shot_seen;
             poll_shot_request();
+            poll_tap_request();
+            poll_type_request();
+            poll_wheel_request();
+            poll_js_request();
             int shot = shot_pending ? shot_pending() : 0;
             if (shot) {
                 pbx_input_nudge();

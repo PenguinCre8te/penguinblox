@@ -122,7 +122,7 @@ static void call_str_long(void *handle, JNIEnv *env, jclass cls, const char *sym
  *   PBX_BROWSER_TRACKER_ID=<digits>           -> adds the RBXEventTrackerV2
  *                                                cookie (see below)
  * Returns a malloc'd "k=v; ..." string, or NULL when no session was given. */
-static char *pbx_session_cookies(void) {
+char *pbx_session_cookies(void) {
     const char *ro = getenv("PBX_ROBLOSECURITY");   /* always the bare value */
     const char *list = getenv("PBX_COOKIES");       /* always "k=v; k2=v2" */
     const char *file = getenv("PBX_COOKIE_FILE");   /* bare value or a full list */
@@ -476,9 +476,12 @@ int pbx_bootstrap(void *handle, int level, const char *version) {
                         const char *s = (*env)->GetStringUTFChars(env, r, NULL);
                         size_t n = s ? strlen(s) : 0;
                         fprintf(stderr,
-                                "[boot] jar readback for %s: %zuB, has .ROBLOSECURITY=%s\n",
+                                "[boot] jar readback for %s: %zuB, has .ROBLOSECURITY=%s, "
+                                "format=%s\n",
                                 probe, n,
-                                (s && strstr(s, ".ROBLOSECURITY")) ? "yes" : "no");
+                                (s && strstr(s, ".ROBLOSECURITY")) ? "yes" : "no",
+                                (s && strchr(s, '\t')) ? "netscape" :
+                                (s && strchr(s, '=')) ? "pairs" : "empty");
                         if (s) (*env)->ReleaseStringUTFChars(env, r, s);
                     } else {
                         fprintf(stderr, "[boot] jar readback for %s: (null)\n", probe);

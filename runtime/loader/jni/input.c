@@ -84,7 +84,7 @@ static struct {
      * travel; $PBX_WHEEL_SIGN / $PBX_WHEEL_SCALE tune both. */
     float wheel_sign;
     float wheel_scale;
-    /* auto-tap self test (up to 4 taps): "m:x,y@s<swap>" moves without clicking,
+    /* auto-tap self test (up to 8 taps): "m:x,y@s<swap>" moves without clicking,
      * "x,y@s<swap>" clicks, "@<seconds>" times it off the wall clock instead. */
     struct {
         float x, y;
@@ -94,7 +94,7 @@ static struct {
         int click;      /* 0 = move only (cursor probe) */
         int fired, stage;
         float px, py;   /* previous injected position, for dx/dy */
-    } taps[4];
+    } taps[8];
     int ntaps;
     /* Synthetic key presses for self tests, so a text field can be exercised
      * without a real keyboard: "h,e,l,l,o@14;28@16" presses the listed
@@ -106,6 +106,13 @@ static struct {
         int fired;
     } keyseq[4];
     int nkeyseq;
+    /* One on-demand click (`./pbx tap X,Y`), pressed on one frame and released
+     * on a later one so the engine sees a real tap. */
+    struct {
+        int stage;      /* 0 idle, 1 press pending, 2 waiting to release */
+        float x, y;     /* engine logical coordinates */
+        double up_at;
+    } click;
     struct timespec t0;
     unsigned long *swap;   /* eglwrap's swap counter, for timing diagnostics */
 } g = { .wheel_sign = -1.0f, .wheel_scale = 1.0f / 3.0f };
@@ -367,7 +374,7 @@ void pbx_input_attach(void *handle) {
     if (nm && *nm) {
         char buf[512];
         snprintf(buf, sizeof buf, "%s", nm);
-        for (char *tok = strtok(buf, ";"); tok && g.ntaps < 4; tok = strtok(NULL, ";")) {
+        for (char *tok = strtok(buf, ";"); tok && g.ntaps < 8; tok = strtok(NULL, ";")) {
             float x = 0, y = 0, t = 12.0f;
             long at_swap = -1;
             int click = 1;
@@ -535,8 +542,82 @@ void pbx_input_nudge(void) {
     g.y = y;
 }
 
+/* evdev scancode for the characters we can type without a modifier. */
+static int scancode_for(char c) {
+    static const struct { char c; int code; } map[] = {
+        {'1',2},{'2',3},{'3',4},{'4',5},{'5',6},{'6',7},{'7',8},{'8',9},
+        {'9',10},{'0',11},{'-',12},{'=',13},{' ',57},{'.',52},{',',51},
+        {'q',16},{'w',17},{'e',18},{'r',19},{'t',20},{'y',21},{'u',22},
+        {'i',23},{'o',24},{'p',25},{'a',30},{'s',31},{'d',32},{'f',33},
+        {'g',34},{'h',35},{'j',36},{'k',37},{'l',38},{'z',44},{'x',45},
+        {'c',46},{'v',47},{'b',48},{'n',49},{'m',50},
+    };
+    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
+        if (map[i].c == c) return map[i].code;
+    return -1;
+}
+
+/* `./pbx type TEXT`: type into whatever TextBox has focus, using the same
+ * scancode path as PBX_TEST_KEY (no modifiers: lowercase letters, digits,
+ * space, '.', ',', '-', '='). */
+void pbx_input_type(const char *text) {
+    if (!text || !g.active || !g.keys_on) return;
+    fprintf(stderr, "[input] type request: %zu char(s)\n", strlen(text));
+    for (const char *p = text; *p; p++) {
+        int code = scancode_for(*p);
+        if (code < 0) continue;
+        do_key(1, code, 0, 0);
+        do_key(0, code, 0, 0);
+    }
+}
+
+/* `./pbx wheel DY`: scroll at the current pointer (same path as a real wheel
+ * event, so it goes through the configured direction/scale). */
+void pbx_input_wheel(float d) {
+    if (!g.active || !g.mouse_wheel) return;
+    fprintf(stderr, "[input] wheel request d=%.2f at (%.1f,%.1f)\n",
+            d, g.x / g.scale, g.y / g.scale);
+    do_wheel(g.x, g.y, d);
+}
+
+void pbx_input_click(float x, float y) {
+    if (!g.active) return;
+    g.click.x = x * g.scale;
+    g.click.y = y * g.scale;
+    g.click.stage = 1;
+}
+
+/* Press/release on separate frames (150 ms apart): the shell's buttons only
+ * fire on a real down+up pair, and a same-frame tap can be collapsed. */
+static void click_tick(void) {
+    if (!g.click.stage) return;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    double t = (double)now.tv_sec + (double)now.tv_nsec / 1e9;
+    float x = g.click.x, y = g.click.y;
+    if (g.click.stage == 1) {
+        fprintf(stderr, "[input] tap request at (%.1f,%.1f)\n", x / g.scale, y / g.scale);
+        if (g.mode & 2) {
+            do_mouse_move(x, y, x - g.x, y - g.y);
+            do_mouse_button(x, y, 1, 0);
+        }
+        if (g.mode & 1) do_touch(A(PBX_ACT_DOWN), x, y, 0);
+        g.x = x;
+        g.y = y;
+        g.click.up_at = t + 0.15;
+        g.click.stage = 2;
+    } else if (t >= g.click.up_at) {
+        if (g.mode & 1) do_touch(A(PBX_ACT_UP), x, y, 0);
+        if (g.mode & 2) do_mouse_button(x, y, 0, 0);
+        fprintf(stderr, "[input] tap request released at (%.1f,%.1f)\n", x / g.scale, y / g.scale);
+        g.click.stage = 0;
+    }
+}
+
 void pbx_input_auto_tap_tick(int frame) {
     (void)frame;
+    click_tick();
     pbx_textinput_tick();   /* deferred initial textbox sync, if any */
     if (!g.ntaps && !g.nkeyseq) return;
     if (!g.active) return;

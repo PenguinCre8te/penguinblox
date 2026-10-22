@@ -43,6 +43,9 @@
 
 static int g_armed;
 static int g_done;
+/* Dynamic request (deep link from the in-app browser), overriding PBX_JOIN_* */
+static PbxJoinRequest g_req;
+static int g_req_valid;
 
 /* The engine reads the params by *field*, through GetFieldID/Get*Field on the
  * object we pass.  Only serve these while a join is in flight, and only for
@@ -62,6 +65,16 @@ static long env_long(const char *name, long dflt) {
     char *end = NULL;
     long r = strtol(v, &end, 10);
     return (end && end != v) ? r : dflt;
+}
+
+static long join_place(void) {
+    if (g_req_valid && g_req.place_id > 0) return g_req.place_id;
+    return env_long("PBX_JOIN_PLACE", 0);
+}
+
+static long join_universe(void) {
+    if (g_req_valid && g_req.universe_id > 0) return g_req.universe_id;
+    return env_long("PBX_JOIN_UNIVERSE", 0);
 }
 
 int pbx_join_field_obj(JNIEnv *e, PbxFieldId *f, jobject *out) {
@@ -97,9 +110,10 @@ int pbx_join_field_obj(JNIEnv *e, PbxFieldId *f, jobject *out) {
     }
     if (!strcmp(n, "gameId")) {
         /* the universe id; the client sends it as a decimal string */
-        long universe = env_long("PBX_JOIN_UNIVERSE", 0);
+        long universe = join_universe();
+        long place = join_place();
         char buf[32];
-        snprintf(buf, sizeof buf, "%ld", universe > 0 ? universe : env_long("PBX_JOIN_PLACE", 0));
+        snprintf(buf, sizeof buf, "%ld", universe > 0 ? universe : place);
         *out = (jobject)pbx_obj_new_string(buf);
         return 1;
     }
@@ -112,7 +126,7 @@ int pbx_join_field_obj(JNIEnv *e, PbxFieldId *f, jobject *out) {
 int pbx_join_field_long(PbxFieldId *f, jlong *out) {
     if (!g_armed || !join_cls(f) || !f->name) return 0;
     if (!strcmp(f->name, "placeId")) {
-        *out = (jlong)env_long("PBX_JOIN_PLACE", 0);
+        *out = (jlong)join_place();
         return 1;
     }
     if (!strcmp(f->name, "userId")) {
@@ -170,7 +184,7 @@ static jobject jg_vrContext(JNIEnv *e, jobject s, const jvalue *a) {
 
 static jlong jg_placeId(JNIEnv *e, jobject s, const jvalue *a) {
     (void)e; (void)s; (void)a;
-    return (jlong)env_long("PBX_JOIN_PLACE", 0);
+    return (jlong)join_place();
 }
 
 static jlong jg_userId(JNIEnv *e, jobject s, const jvalue *a) {
@@ -197,10 +211,10 @@ static jboolean jg_false(JNIEnv *e, jobject s, const jvalue *a) {
 /* gameId carries the universe id as a decimal string */
 static jobject jg_gameId(JNIEnv *e, jobject s, const jvalue *a) {
     (void)e; (void)s; (void)a;
-    long universe = env_long("PBX_JOIN_UNIVERSE", 0);
+    long universe = join_universe();
+    long place = join_place();
     char buf[32];
-    snprintf(buf, sizeof buf, "%ld",
-             universe > 0 ? universe : env_long("PBX_JOIN_PLACE", 0));
+    snprintf(buf, sizeof buf, "%ld", universe > 0 ? universe : place);
     return (jobject)pbx_obj_new_string(buf);
 }
 
@@ -270,8 +284,8 @@ void pbx_join_register(void) {
 int pbx_join_armed(void) { return !g_armed && !g_done && env_or("PBX_JOIN_PLACE", NULL) != NULL; }
 
 int pbx_join_start(void *handle) {
-    const char *place = env_or("PBX_JOIN_PLACE", NULL);
-    if (!place) return 0;
+    long place = join_place();
+    if (place <= 0) return 0;
     if (g_done) return 0;
     g_done = 1;
 
@@ -297,9 +311,9 @@ int pbx_join_start(void *handle) {
     typedef jint (*StartGameFn)(JNIEnv *, jclass, jobject);
     jint r = ((StartGameFn)fn)(env, gl, params);
     g_armed = 0;
-    fprintf(stderr, "[join] nativeAppBridgeV2StartGameWithParam(placeId=%s, userId=%ld, "
+    fprintf(stderr, "[join] nativeAppBridgeV2StartGameWithParam(placeId=%ld, userId=%ld, "
                     "universe=%ld) -> %d\n",
-            place, env_long("PBX_JOIN_USER", 0), env_long("PBX_JOIN_UNIVERSE", 0), (int)r);
+            place, env_long("PBX_JOIN_USER", 0), join_universe(), (int)r);
     if ((*env)->ExceptionCheck(env)) {
         fprintf(stderr, "[join] exception from StartGameWithParam\n");
         (*env)->ExceptionDescribe(env);
@@ -307,4 +321,20 @@ int pbx_join_start(void *handle) {
         return -1;
     }
     return (int)r;
+}
+
+/* Browser-driven join: a `roblox://experiences/start?placeId=...` deep link
+ * from the server list. The engine joins the place (matchmaking picks a
+ * server); the deep link's gameInstanceId is kept for diagnostics. */
+int pbx_join_start_request(void *handle, const PbxJoinRequest *req) {
+    if (!req || req->place_id <= 0) return 0;
+    g_req = *req;
+    g_req_valid = 1;
+    g_done = 0;
+    fprintf(stderr, "[join] deep link: place=%ld instance=%s origin=%s\n",
+            req->place_id, req->game_instance_id[0] ? req->game_instance_id : "(any)",
+            req->join_attempt_origin[0] ? req->join_attempt_origin : "(none)");
+    int r = pbx_join_start(handle);
+    g_req_valid = 0;
+    return r;
 }

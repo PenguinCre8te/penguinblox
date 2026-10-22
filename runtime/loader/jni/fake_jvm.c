@@ -9,6 +9,7 @@
  * pointer-to-pointer view of the struct). */
 #define _GNU_SOURCE
 #include "fake_jvm.h"
+#include "browser.h"
 
 #include <time.h>
 
@@ -1030,6 +1031,15 @@ static void impl_onDataModelNotification(JNIEnv *e, jobject self, const jvalue *
     (void)self;
     dump_notification("onDataModelNotificationCallback", a);
     pbx_webview_late_init();
+    /* The login retry stores the fresh session in the engine's CookieJar (the
+     * challenge page itself never sees it). Persist it at DID_LOG_IN so the
+     * next boot is signed in; HOME_PAGE_INTERACTIVE repeats it in case the jar
+     * is filled slightly later. */
+    char *kind = pbx_jstring_dup((jstring)a[0].l);
+    if (kind && (strcmp(kind, "DID_LOG_IN") == 0 ||
+                 strcmp(kind, "HOME_PAGE_INTERACTIVE") == 0))
+        pbx_browser_request_persist();
+    free(kind);
 }
 
 /* NativeGLJavaInterface.openNativeOverlay(url, params)

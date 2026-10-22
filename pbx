@@ -680,6 +680,85 @@ def step_shot(args: list[str]) -> None:
     print(f"shot: {out}")
 
 
+def step_tap(args: list[str]) -> None:
+    """`./pbx tap X,Y`: click at window pixel (x,y) in the running loader.
+
+    Writes `<PBX_DUMP_FRAME>.tap`; the loader's main loop injects a press and a
+    release (150 ms apart) through the same input path as a real mouse click.
+    Useful when the UI only reveals what to tap after a screenshot.
+    """
+    if len(args) != 1:
+        raise SystemExit("tap: usage: ./pbx tap X,Y")
+    parts = args[0].replace(" ", ",").split(",")
+    if len(parts) != 2:
+        raise SystemExit("tap: expected X,Y")
+    try:
+        x, y = float(parts[0]), float(parts[1])
+    except ValueError:
+        raise SystemExit("tap: X,Y must be numbers")
+    pids = subprocess.run(["pgrep", "-x", "Main"], capture_output=True,
+                          text=True).stdout.split()
+    if not pids:
+        raise SystemExit("tap: no loader is running (start one with `./pbx run`)")
+    request = Path(str(shot_base()) + ".tap")
+    ensure_dir(request.parent)
+    request.write_text(f"{x:g},{y:g}\n")
+    print(f"tap: {x:g},{y:g}")
+
+
+def step_type(args: list[str]) -> None:
+    """`./pbx type TEXT`: type into the focused text box of the running loader."""
+    if not args:
+        raise SystemExit("type: usage: ./pbx type TEXT")
+    text = " ".join(args)
+    pids = subprocess.run(["pgrep", "-x", "Main"], capture_output=True,
+                          text=True).stdout.split()
+    if not pids:
+        raise SystemExit("type: no loader is running (start one with `./pbx run`)")
+    request = Path(str(shot_base()) + ".type")
+    ensure_dir(request.parent)
+    request.write_text(text + "\n")
+    print(f"type: {len(text)} char(s)")
+
+
+def step_wheel(args: list[str]) -> None:
+    """`./pbx wheel DY`: scroll the running window at the current pointer."""
+    if len(args) != 1:
+        raise SystemExit("wheel: usage: ./pbx wheel DY")
+    try:
+        d = float(args[0])
+    except ValueError:
+        raise SystemExit("wheel: DY must be a number")
+    pids = subprocess.run(["pgrep", "-x", "Main"], capture_output=True,
+                          text=True).stdout.split()
+    if not pids:
+        raise SystemExit("wheel: no loader is running (start one with `./pbx run`)")
+    request = Path(str(shot_base()) + ".wheel")
+    ensure_dir(request.parent)
+    request.write_text(f"{d:g}\n")
+    print(f"wheel: {d:g}")
+
+
+def step_eval(args: list[str]) -> None:
+    """`./pbx eval JS`: run JavaScript in the running embedded page (debug aid).
+
+    Writes `<PBX_DUMP_FRAME>.js`; the loader hands the snippet to pbx-browser,
+    which logs the result as `[pbx-browser] eval: ...`. Handy for clicking a
+    page control the engine's own input path cannot reach.
+    """
+    if not args:
+        raise SystemExit("eval: usage: ./pbx eval 'js'")
+    js = " ".join(args)
+    pids = subprocess.run(["pgrep", "-x", "Main"], capture_output=True,
+                          text=True).stdout.split()
+    if not pids:
+        raise SystemExit("eval: no loader is running (start one with `./pbx run`)")
+    request = Path(str(shot_base()) + ".js")
+    ensure_dir(request.parent)
+    request.write_text(js + "\n")
+    print("eval: queued")
+
+
 JOIN_OPTS = {
     "universe": "PBX_JOIN_UNIVERSE",
     "user": "PBX_JOIN_USER",
@@ -771,6 +850,14 @@ def main(argv: list[str]) -> None:
         step_run(rest, probe=False)
     elif cmd == "shot":
         step_shot(rest)
+    elif cmd == "tap":
+        step_tap(rest)
+    elif cmd == "type":
+        step_type(rest)
+    elif cmd == "wheel":
+        step_wheel(rest)
+    elif cmd == "eval":
+        step_eval(rest)
     elif cmd == "join":
         step_join(rest)
     elif cmd == "login":

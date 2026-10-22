@@ -69,6 +69,10 @@ or directly:
 ./pbx run --size 1920x1080 # extra args go to the loader
 ./pbx join 1818            # boot straight into a place (no UI clicking)
 ./pbx shot                 # grab the running window -> workspace/data/shots/latest.png
+./pbx tap 427,253          # click at window pixel (x,y) in the running window
+./pbx type "hello"         # type into the focused text box
+./pbx wheel -3             # scroll at the current pointer
+./pbx eval 'document.title' # run JS in the embedded page (debug aid)
 ./pbx probe                # dlopen + JNI_OnLoad only, no window
 ./pbx inspect              # list JNI entry points of the patched engine
 ./pbx status | clean
@@ -549,6 +553,23 @@ A run that opens the server list looks like this on stderr:
 [browser] pushed 412B of cookies into the engine jar
 ```
 
+**Join on the server list.** Clicking *Join* in that page does not navigate
+the app: the page emits a `roblox://experiences/start?placeId=…` deep link.
+The loader parses it (`placeId`, `gameInstanceId`, `joinAttemptId`,
+`joinAttemptOrigin`) and starts the game through the very same
+`nativeAppBridgeV2StartGameWithParam` call as `./pbx join`, instead of handing
+it to `xdg-open` (which merely opened a browser on the Roblox homepage):
+
+```
+[browser] deep link join: place=4924922222 instance=2aa61c04-… 
+[join] deep link: place=4924922222 instance=2aa61c04-… origin=publicServerListJoin
+[join] nativeAppBridgeV2StartGameWithParam(placeId=4924922222, …, universe=0) -> 1
+```
+
+The engine then matchmakes into the place (the deep link's server instance is
+logged but not yet forwarded — the params object exposes no instance field).
+Any other external scheme still goes to `xdg-open`.
+
 | Variable | Meaning |
 |---|---|
 | `PBX_WEBVIEW` | `embedded` (default, in-app WebKitGTK) \| `external` (`xdg-open`) \| `log` (record URLs only) \| `off` (no platform at all) |
@@ -557,6 +578,10 @@ A run that opens the server list looks like this on stderr:
 | `PBX_WEBVIEW_KEEP` | do **not** report the window closed — leaves the engine's blank overlay up (debugging) |
 | `PBX_JS_ROUTE` | page→engine callback channel: `bus` (default, what Android does), `dms`, `mem`, `all` |
 | `PBX_TRACE_BUS` | log every message the engine publishes/consumes on the WebView bus |
+
+`./pbx eval '<js>'` is the ad-hoc counterpart: the snippet runs inside the
+embedded page and its result is logged as `[pbx-browser] eval: …` (useful for
+clicking a page control that the engine's native input path cannot reach).
 
 The challenge callback needs one wire the loader must hold up: the engine's
 `WebViewProtocolCore` (the subscriber of `WebView.handleJavascriptCallback`) is
@@ -631,7 +656,7 @@ Input:
 | `PBX_WHEEL_SIGN` | `-1` | wheel direction (desktop reverses Android's touch-drag scroll) |
 | `PBX_WHEEL_SCALE` | `1/3` | wheel travel multiplier |
 | `PBX_TEST_KEY` | unset | synthetic typing for self tests: `"35,18,38,38,24@16"` presses the listed scancodes at 16 s |
-| `PBX_AUTO_TAP` | unset | `"x,y@t[;x,y@t…]"` — synthetic taps in **window pixels** at `t` seconds (max 4) |
+| `PBX_AUTO_TAP` | unset | `"x,y@t[;x,y@t…]"` — synthetic taps in **window pixels** at `t` seconds (max 8) |
 | `PBX_TEST_SCALE` | unset | lock the buffer scale (test the HiDPI path on a scale-1 desktop) |
 | `PBX_TEST_RESIZE` | unset | `"<sec>:fullscreen"` \| `"<sec>:<W>x<H>"` — force a resize without a mouse |
 | `PBX_TRACE_ANW` | off | log `ANativeWindow`/`eglQuerySurface` geometry handoffs |

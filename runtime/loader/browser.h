@@ -16,6 +16,11 @@ int pbx_browser_running(void);
  * missing, and deep links the browser cannot navigate. */
 void pbx_open_external(const char *url);
 
+/* Take a pending game join from a roblox:// deep link (server-list Join).
+ * Returns 1 and fills out when one is queued; consume it on the main thread. */
+struct PbxJoinRequest;
+int pbx_browser_take_join(struct PbxJoinRequest *out);
+
 /* Run JavaScript in the page (the engine's answer to a bridge command, e.g.
  * the nativeCallback(callbackID, status, params) snippet). */
 void pbx_browser_eval(const char *js);
@@ -24,3 +29,11 @@ void pbx_browser_eval(const char *js);
  * window-closed message). Engine calls are only safe on the loader's main
  * thread, so the main loop must call this every iteration. */
 void pbx_browser_tick(void);
+
+/* After a successful sign-in the engine's CookieJar holds the new
+ * .ROBLOSECURITY; request that the main loop copies it to the session file
+ * (JNI is only safe there). Safe from the engine's notification thread. */
+void pbx_browser_request_persist(void);
+
+/* Do the copy now, on the main thread. Returns 1 when a session was written. */
+int pbx_browser_persist_session(void);

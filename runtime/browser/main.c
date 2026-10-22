@@ -94,6 +94,36 @@ static void cookies_done(GObject *src, GAsyncResult *res, gpointer data) {
     }
 }
 
+/* Seed the WebKit jar from $PBX_BROWSER_COOKIES ("k=v; k2=v2"): the loader
+ * builds it from the app's boot session plus the engine's CookieJar, so pages
+ * opened from the shell (server list, purchases, ...) start signed in instead
+ * of showing a login form. All Roblox cookies are scoped to .roblox.com. */
+static void seed_cookies(void) {
+    const char *list = getenv("PBX_BROWSER_COOKIES");
+    if (!list || !*list) return;
+    WebKitNetworkSession *session =
+        webkit_web_view_get_network_session(WEBKIT_WEB_VIEW(g_view));
+    WebKitCookieManager *cm = webkit_network_session_get_cookie_manager(session);
+    char *copy = g_strdup(list);
+    int n = 0;
+    for (char *save = NULL, *tok = strtok_r(copy, ";", &save); tok;
+         tok = strtok_r(NULL, ";", &save)) {
+        while (*tok == ' ' || *tok == '\t') tok++;
+        char *eq = strchr(tok, '=');
+        if (!eq || eq == tok) continue;
+        *eq = 0;
+        SoupCookie *c = soup_cookie_new(tok, eq + 1, ".roblox.com", "/", -1);
+        if (!c) continue;
+        soup_cookie_set_secure(c, TRUE);
+        soup_cookie_set_http_only(c, TRUE);
+        webkit_cookie_manager_add_cookie(cm, c, NULL, NULL, NULL);
+        soup_cookie_free(c);
+        n++;
+    }
+    g_free(copy);
+    fprintf(stderr, "[pbx-browser] seeded %d cookie(s) from the app session\n", n);
+}
+
 static void report_cookies(void) {
     WebKitNetworkSession *session =
         webkit_web_view_get_network_session(WEBKIT_WEB_VIEW(g_view));
@@ -332,6 +362,8 @@ static gboolean on_close_request(GtkWindow *win, gpointer data) {
     return TRUE;
 }
 
+static void js_done(GObject *src, GAsyncResult *res, gpointer data);
+
 /* ---- loader -> browser -------------------------------------------------- */
 
 /* The channel is binary (WebKit's own fds share this process), so read raw
@@ -356,7 +388,7 @@ static gboolean on_socket_input(GIOChannel *ch, GIOCondition cond, gpointer data
             webkit_web_view_load_uri(WEBKIT_WEB_VIEW(g_view), start + 4);
         else if (g_str_has_prefix(start, "JS ") && g_view)
             webkit_web_view_evaluate_javascript(WEBKIT_WEB_VIEW(g_view), start + 3,
-                                                -1, NULL, NULL, NULL, NULL, NULL);
+                                                -1, NULL, NULL, NULL, js_done, NULL);
         else if (g_strcmp0(start, "CLOSE") == 0 && g_window)
             gtk_window_close(GTK_WINDOW(g_window));
         start = nl + 1;
@@ -364,6 +396,25 @@ static gboolean on_socket_input(GIOChannel *ch, GIOCondition cond, gpointer data
     used = strlen(start);
     if (start != buf) memmove(buf, start, used + 1);
     return TRUE;
+}
+
+/* Log the result of an injected snippet (the `./pbx eval` debug aid). */
+static void js_done(GObject *src, GAsyncResult *res, gpointer data) {
+    (void)data;
+    GError *err = NULL;
+    JSCValue *v = webkit_web_view_evaluate_javascript_finish(
+        WEBKIT_WEB_VIEW(src), res, &err);
+    if (err) {
+        fprintf(stderr, "[pbx-browser] eval failed: %s\n", err->message);
+        g_error_free(err);
+        return;
+    }
+    if (v) {
+        char *s = jsc_value_to_string(v);
+        fprintf(stderr, "[pbx-browser] eval: %.800s\n", s ? s : "(null)");
+        g_free(s);
+        g_object_unref(v);
+    }
 }
 
 static void activate(GtkApplication *app, gpointer data) {
@@ -398,6 +449,9 @@ static void activate(GtkApplication *app, gpointer data) {
     g_signal_connect(g_view, "decide-policy", G_CALLBACK(on_decide_policy), NULL);
     g_signal_connect(g_view, "create", G_CALLBACK(on_create), NULL);
     gtk_window_set_child(GTK_WINDOW(g_window), g_view);
+
+    /* Share the app's session before the first request. */
+    seed_cookies();
 
     /* Drop the engine's topmost/always-on-top hint: this is a normal window. */
     gtk_window_present(GTK_WINDOW(g_window));
