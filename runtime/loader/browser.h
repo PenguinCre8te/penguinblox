@@ -21,6 +21,9 @@ void pbx_open_external(const char *url);
 struct PbxJoinRequest;
 int pbx_browser_take_join(struct PbxJoinRequest *out);
 
+/* Debug aid: dump the memory around `needle` (see ./pbx scan). */
+void pbx_debug_scan(const char *needle);
+
 /* Run JavaScript in the page (the engine's answer to a bridge command, e.g.
  * the nativeCallback(callbackID, status, params) snippet). */
 void pbx_browser_eval(const char *js);

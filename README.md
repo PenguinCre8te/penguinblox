@@ -73,6 +73,7 @@ or directly:
 ./pbx type "hello"         # type into the focused text box
 ./pbx wheel -3             # scroll at the current pointer
 ./pbx eval 'document.title' # run JS in the embedded page (debug aid)
+./pbx scan Game.launch      # dump loader memory around a string (debug aid)
 ./pbx probe                # dlopen + JNI_OnLoad only, no window
 ./pbx inspect              # list JNI entry points of the patched engine
 ./pbx status | clean

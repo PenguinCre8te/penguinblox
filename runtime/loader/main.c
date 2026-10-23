@@ -106,6 +106,27 @@ static void poll_tap_request(void) {
     if (n == 2) pbx_input_click(x, y);
 }
 
+/* `./pbx scan TEXT`: dump memory around TEXT (debug aid). */
+static void poll_scan_request(void) {
+    static char req[4200];
+    static int inited;
+    if (!inited) {
+        inited = 1;
+        const char *base = getenv("PBX_DUMP_FRAME");
+        if (base && *base) snprintf(req, sizeof req, "%s.scan", base);
+    }
+    if (!req[0]) return;
+    FILE *f = fopen(req, "r");
+    if (!f) return;
+    char text[300];
+    size_t n = fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    unlink(req);
+    text[n] = 0;
+    while (n && (text[n - 1] == '\n' || text[n - 1] == '\r')) text[--n] = 0;
+    if (n) pbx_debug_scan(text);
+}
+
 /* `./pbx eval JS`: run a snippet in the embedded page (debug aid). */
 static void poll_js_request(void) {
     static char req[4200];
@@ -356,6 +377,7 @@ int main(int argc, char **argv) {
             poll_type_request();
             poll_wheel_request();
             poll_js_request();
+            poll_scan_request();
             int shot = shot_pending ? shot_pending() : 0;
             if (shot) {
                 pbx_input_nudge();

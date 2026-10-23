@@ -1015,6 +1015,66 @@ void pbx_browser_eval(const char *js) {
     free(line);
 }
 
+/* Debug aid (`./pbx scan <text>`): find a string in the process's heap and
+ * log the bytes around it. Handy for inspecting the app shell's SDUI data
+ * (e.g. `launch_experience_action`) without a debugger. */
+void pbx_debug_scan(const char *needle) {
+    size_t nl = strlen(needle);
+    if (nl < 4 || nl > 256) {
+        BL("scan: needle must be 4..256 bytes\n");
+        return;
+    }
+    FILE *maps = fopen("/proc/self/maps", "r");
+    int mem = open("/proc/self/mem", O_RDONLY);
+    if (!maps || mem < 0) {
+        if (maps) fclose(maps);
+        if (mem >= 0) close(mem);
+        BL("scan: cannot open maps/mem\n");
+        return;
+    }
+    const size_t CH = 1u << 20, OV = 4096;
+    char *buf = (char *)malloc(CH + OV);
+    char line[512];
+    int hits = 0;
+    struct timespec t0, now;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    while (buf && hits < 8 && fgets(line, sizeof line, maps)) {
+        unsigned long a, b;
+        char perms[8];
+        if (sscanf(line, "%lx-%lx %7s", &a, &b, perms) != 3) continue;
+        if (perms[0] != 'r') continue;
+        for (unsigned long off = a; off < b && hits < 8; off += CH) {
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            double dt = (double)(now.tv_sec - t0.tv_sec) +
+                        (double)(now.tv_nsec - t0.tv_nsec) / 1e9;
+            if (dt > 8.0) { BL("scan: time limit reached\n"); goto done; }
+            size_t want = (size_t)((b - off < CH + OV) ? b - off : CH + OV);
+            ssize_t n = pread(mem, buf, want, (off_t)off);
+            if (n < (ssize_t)nl) continue;
+            for (ssize_t i = 0; i + (ssize_t)nl <= n; i++) {
+                if (memcmp(buf + i, needle, nl)) continue;
+                ssize_t s0 = i - 160; if (s0 < 0) s0 = 0;
+                ssize_t e0 = i + (ssize_t)nl + 320; if (e0 > n) e0 = n;
+                char ctx[520];
+                size_t o = 0;
+                for (ssize_t k = s0; k < e0 && o + 5 < sizeof ctx; k++) {
+                    unsigned char c = (unsigned char)buf[k];
+                    ctx[o++] = (c >= 32 && c < 127) ? (char)c : '.';
+                }
+                ctx[o] = 0;
+                BL("scan hit %d: %s\n", ++hits, ctx);
+                i += (ssize_t)nl - 1;
+                if (hits >= 8) break;
+            }
+        }
+    }
+done:
+    free(buf);
+    close(mem);
+    fclose(maps);
+    if (!hits) BL("scan: no hits for '%s'\n", needle);
+}
+
 void pbx_browser_shutdown(void) {
     pbx_browser_close();
     if (g_fd >= 0) {

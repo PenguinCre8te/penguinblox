@@ -759,6 +759,21 @@ def step_eval(args: list[str]) -> None:
     print("eval: queued")
 
 
+def step_scan(args: list[str]) -> None:
+    """`./pbx scan TEXT`: dump process memory around TEXT (debug aid)."""
+    if not args:
+        raise SystemExit("scan: usage: ./pbx scan TEXT")
+    needle = " ".join(args)
+    pids = subprocess.run(["pgrep", "-x", "Main"], capture_output=True,
+                          text=True).stdout.split()
+    if not pids:
+        raise SystemExit("scan: no loader is running (start one with `./pbx run`)")
+    request = Path(str(shot_base()) + ".scan")
+    ensure_dir(request.parent)
+    request.write_text(needle + "\n")
+    print("scan: queued")
+
+
 JOIN_OPTS = {
     "universe": "PBX_JOIN_UNIVERSE",
     "user": "PBX_JOIN_USER",
@@ -858,6 +873,8 @@ def main(argv: list[str]) -> None:
         step_wheel(rest)
     elif cmd == "eval":
         step_eval(rest)
+    elif cmd == "scan":
+        step_scan(rest)
     elif cmd == "join":
         step_join(rest)
     elif cmd == "login":
