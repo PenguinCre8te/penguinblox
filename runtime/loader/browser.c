@@ -604,6 +604,9 @@ static int parse_join_link(const char *url, PbxJoinRequest *r) {
     url_param(q, "joinAttemptId", r->join_attempt_id, sizeof r->join_attempt_id);
     url_param(q, "joinAttemptOrigin", r->join_attempt_origin, sizeof r->join_attempt_origin);
     url_param(q, "launchData", r->launch_data, sizeof r->launch_data);
+    url_param(q, "accessCode", r->access_code, sizeof r->access_code);
+    url_param(q, "linkCode", r->link_code, sizeof r->link_code);
+    url_param(q, "reservedServerAccessCode", r->reserved_code, sizeof r->reserved_code);
     return r->place_id > 0;
 }
 

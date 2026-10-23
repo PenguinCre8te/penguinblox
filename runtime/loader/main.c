@@ -364,7 +364,15 @@ int main(int argc, char **argv) {
              * roblox:// deep link; start the game the same way the Java shell
              * would when the user presses Join. */
             PbxJoinRequest jr;
-            if (pbx_browser_take_join(&jr)) pbx_join_start_request(handle, &jr);
+            if (pbx_browser_take_join(&jr)) {
+                pbx_join_start_request(handle, &jr);
+                /* The page handed the join over; its window has done its job. */
+                pbx_browser_close();
+            }
+            /* Play button in the app shell: the launch request it published on
+             * the message bus (jni/launch.c). Same join path, no window to
+             * close - the browser never saw it. One request per tick wins. */
+            else if (pbx_launch_take(&jr)) pbx_join_start_request(handle, &jr);
         }
         pbx_webview_probe_tick();
         /* `./pbx shot`: make the shell repaint so the next swap can be

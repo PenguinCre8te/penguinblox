@@ -428,9 +428,9 @@ use `PT_DYNAMIC`, not sections.
  8. ✅ *Accept (partial):* the desktop layout renders, the pointer is aligned,
     the OS cursor is gone (engine cursor visible), scrolling is reversed and
     damped, and `./pbx join` runs a live game with the desktop profile. Still
-    open: the app-shell **Join** button (it launches the game activity through
-    Java — the fake JVM has no activity stack; `./pbx join` supplies the same
-    `StartGameParams` directly). TextBoxes now type live, with a caret and
+    open at the time: the app-shell **Join** button — closed in P12 (it
+    publishes a launch request on the message bus, and nothing was subscribed
+    to it). TextBoxes now type live, with a caret and
     password masking, and no longer blur on a typing pause.
 
 **P11 — embedded browser: verification challenge calls back — done**
@@ -494,6 +494,53 @@ use `PT_DYNAMIC`, not sections.
     the bare `/challenge/cdn/hybrid` navigation
     (`PBX_BROWSER_AUTOCLOSE`), and the loader then publishes
     `WebView.handleWindowClose`.
+
+**P12 — the Play button: launch over the message bus — done**
+ 1. The experience page's blue **Play** button did nothing in this runtime: taps
+    produced only `[input]` lines — no JNI call, no HTTP request, not even a log
+    line, while the `…` and join-with-friend buttons next to it responded. The
+    button is not disabled and does not call Java: the app shell *publishes* a
+    launch request on the message bus, under the id returned by the native
+    `Java_com_roblox_universalapp_experience_JNIExperienceProtocol_getLaunchId`
+    — a constant, `Game.launch`.
+ 2. On Android the only subscriber is the Java class `Lcm/a;`
+    (ExperienceProtocol):
+    `MessageBus.t(getLaunchId(), cb)` → `g(cb)` wraps it → `doSubscribeRaw`,
+    then `Lcm/a$a.a(JSONObject)` hands the payload to `Lsg/p;->b`, which
+    requires `placeId>0` (or `conversationId>0`) before `Lsg/p;->j`
+    ("startLaunchGame") → `ExperienceSession` → `wh/h0.C` →
+    `nativeAppBridgeV2StartGameWithParam`. The fake JVM never runs `Lcm/a;`, so
+    no subscriber existed and the publish vanished silently — a missing
+    subscriber, not a broken button.
+ 3. Fix, loader-side (`runtime/loader/jni/launch.c`): dlsym `getLaunchId()` and
+    `doSubscribeRaw`, subscribe under the returned key and claim every payload.
+    `getLaunchId()`'s string lives in `.bss`, so it has to be *called*; and
+    `MessageBus.u()` hands its argument straight to `doSubscribeRaw` without
+    `getMessageId()` — the return value already is the message id. Registered
+    from `bootstrap.c` beside `pbx_webview_init()`, so it holds with
+    `PBX_WEBVIEW=off`.
+ 4. Two delivery routes, one handler: the engine may resolve `run` either on
+    our object's class (`pbx/LaunchCallback`, registered in launch.c) or on
+    `com/roblox/universalapp/messagebus/RawCallback` — `doSubscribeRaw`'s
+    declared parameter type. `webview.c` owns that class and now registers its
+    impl table *before* the `PBX_WEBVIEW=off` early return; its handler forwards
+    launch payloads to `pbx_launch_on_payload()` first, because a URL-less
+    payload would otherwise read as the engine's close-window message and shut
+    the browser. A message reaches exactly one of the two.
+ 5. The payload is queued under a mutex and drained by the main loop into
+    `pbx_join_start_request()` — the same join path as a server-list deep link,
+    so `StartGameParams` is built on the main thread. The launch JSON carries
+    `placeId`, `joinAttemptId`, `joinAttemptOrigin` (no user, no universe), and
+    `join.c`'s getters now prefer a dynamic request over the `PBX_JOIN_*`
+    environment (`userId`, `accessCode`, `linkCode`, `launchData`,
+    `joinAttemptId/Origin`, `reservedServerAccessCode`, plus the previously
+    missing `gameIdToExclude`); the deep-link parser gained the three codes.
+ 6. ✅ *Accept:* on the Brookhaven page a tap on Play logs
+    `[launch] request: {"placeId":4924922222,…}` →
+    `[join] nativeAppBridgeV2StartGameWithParam(…) -> 1` →
+    `onGameLoaded … placeId:4924922222`, and the world renders.
+    `gameInstanceId` is still not forwarded (`StartGameParams` exposes no
+    instance field) — kept as a known limitation in the README.
 
 ## 7. Risks & mitigations
 

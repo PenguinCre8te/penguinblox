@@ -576,6 +576,11 @@ int pbx_bootstrap(void *handle, int level, const char *version) {
      * are routed through this protocol. See jni/webview.c. */
     pbx_webview_init(handle);
 
+    /* Same story for the experience Play button: the app shell publishes its
+     * launch request on the message bus, and the Java ExperienceProtocol that
+     * would have received it does not exist here. Subscribe in its place. */
+    pbx_launch_init(handle);
+
     /* `wh.e.F(surface)` returning into `ActivityNativeMain.loadDataModel()`,
      * which then calls `nativeAppBridgeStartLuaAppDM()` to create the
      * DataModel/AppShell the renderer paints. */

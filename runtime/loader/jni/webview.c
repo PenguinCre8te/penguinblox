@@ -128,8 +128,9 @@ static void pbx_keep_protocol(void) {
 
 /* ------------------------------------------------------------------ */
 /* tiny JSON reader: the bus payloads are engine-produced, and all we  */
-/* need is the string member carrying the URL. (Nested lookups work:   */
-/* the scan matches any `"key":` member, at any depth.)                */
+/* need is one member at a time - the URL of a window message, the     */
+/* placeId of a launch request (launch.c shares the reader). (Nested   */
+/* lookups work: the scan matches any `"key":` member, at any depth.)  */
 /* ------------------------------------------------------------------ */
 
 static const char *json_skip_ws(const char *p) {
@@ -137,7 +138,7 @@ static const char *json_skip_ws(const char *p) {
     return p;
 }
 
-static const char *json_find_value(const char *json, const char *key) {
+const char *pbx_json_find_value(const char *json, const char *key) {
     if (!json || !key || !*key) return NULL;
     size_t klen = strlen(key);
     for (const char *p = json; (p = strchr(p, '"')) != NULL;) {
@@ -155,8 +156,8 @@ static const char *json_find_value(const char *json, const char *key) {
     return NULL;
 }
 
-static char *json_get_string(const char *json, const char *key) {
-    const char *v = json_find_value(json, key);
+char *pbx_json_get_string(const char *json, const char *key) {
+    const char *v = pbx_json_find_value(json, key);
     if (!v || *v != '"') return NULL;
     v++;
     char *out = calloc(1, strlen(v) + 1);
@@ -201,6 +202,19 @@ static char *json_get_string(const char *json, const char *key) {
         v++;
     }
     return out;
+}
+
+/* Number member (the launch payloads carry placeId/userId as numbers). Quoted
+ * digits are accepted too - the bus payloads are engine-produced, but the cost
+ * of being liberal is one branch. */
+long pbx_json_get_long(const char *json, const char *key, long dflt) {
+    const char *v = pbx_json_find_value(json, key);
+    if (!v) return dflt;
+    if (*v == '"') v++;
+    if (*v != '-' && (*v < '0' || *v > '9')) return dflt;
+    char *end = NULL;
+    long r = strtol(v, &end, 10);
+    return (end && end != v) ? r : dflt;
 }
 
 /* ------------------------------------------------------------------ */
@@ -264,9 +278,9 @@ void pbx_webview_report_closed(void) {
  * URL key (WebViewProtocol$b logs "Attempted to open WebView window with no
  * URL" when it is missing); a close-window message is an empty object. */
 static void handle_window_message(const char *json) {
-    char *url = json_get_string(json, g_url_key);
+    char *url = pbx_json_get_string(json, g_url_key);
     if (url && *url) {
-        char *title = json_get_string(json, "title");
+        char *title = pbx_json_get_string(json, "title");
         WL("open window url=%s%s%s\n", url, title ? " title=" : "", title ? title : "");
         if (pbx_webview_external()) {
             if (webview_embedded()) {
@@ -303,6 +317,15 @@ static void impl_raw_run(JNIEnv *env, jobject self, const jvalue *a) {
     (void)self;
     char *json = pbx_jstring_dup((jstring)a[0].l);
     if (json) {
+        /* The Play button's launch request reaches this handler whenever the
+         * engine resolves `run` on RawCallback (its declared callback type)
+         * instead of on our object's own class - see jni/launch.c. Claim it
+         * first: a payload with no URL would otherwise read as the engine's
+         * close-window message and shut the browser. */
+        if (pbx_launch_on_payload(json)) {
+            free(json);
+            return;
+        }
         WL("bus callback: %.400s\n", json);
         handle_window_message(json);
         free(json);
@@ -580,6 +603,30 @@ void pbx_webview_init(void *handle) {
     if (!handle) return;
     pbx_browser_attach_engine(handle);
 
+    /* Handlers the bus invokes on callback objects. Registered unconditionally
+     * - before the PBX_WEBVIEW=off early return - because dispatch picks the
+     * first impl per (class, name, signature) and this is the only place that
+     * owns the RawCallback class. The launch subscriber (jni/launch.c) is
+     * routed through it too, so the Play button works in every webview mode. */
+    static const PbxJniImpl impls[] = {
+        {"com/roblox/universalapp/messagebus/MessageBus$a", "run",
+         "(Ljava/lang/String;)V", PBXRET_VOID, (void *)impl_raw_run},
+        {"com/roblox/universalapp/messagebus/RawCallback", "run",
+         "(Ljava/lang/String;)V", PBXRET_VOID, (void *)impl_raw_run},
+        {"com/roblox/universalapp/messagebus/MessageBus$b", "run",
+         "(Ljava/lang/String;)Ljava/lang/String;", PBXRET_OBJ, (void *)impl_request_run},
+        {"com/roblox/universalapp/messagebus/RequestHandlerRaw", "run",
+         "(Ljava/lang/String;)Ljava/lang/String;", PBXRET_OBJ, (void *)impl_request_run},
+        {"com/roblox/engine/jni/memstorage/Callback", "onItemSet",
+         "(Ljava/lang/String;)V", PBXRET_VOID, (void *)impl_mem_onitem},
+        {"com/roblox/universalapp/messagebus/RawCallback", "runTrace",
+         "(Ljava/lang/String;)V", PBXRET_VOID, (void *)impl_trace_run},
+        {"pbx/TraceCallback", "run",
+         "(Ljava/lang/String;)V", PBXRET_VOID, (void *)impl_trace_run},
+    };
+    for (size_t i = 0; i < sizeof impls / sizeof impls[0]; i++)
+        pbx_jni_register(&impls[i]);
+
     /* WebViewProtocol.signalJavascriptCallback() has two implementations,
      * selected by two FFlag bytes baked into this build (true by default):
      * with either set it publishes {"command": <json>} on the message bus
@@ -610,26 +657,6 @@ void pbx_webview_init(void *handle) {
         WL("no JNIEnv; platform disabled\n");
         return;
     }
-
-    /* Handlers the bus will invoke on the objects we register below. */
-    static const PbxJniImpl impls[] = {
-        {"com/roblox/universalapp/messagebus/MessageBus$a", "run",
-         "(Ljava/lang/String;)V", PBXRET_VOID, (void *)impl_raw_run},
-        {"com/roblox/universalapp/messagebus/RawCallback", "run",
-         "(Ljava/lang/String;)V", PBXRET_VOID, (void *)impl_raw_run},
-        {"com/roblox/universalapp/messagebus/MessageBus$b", "run",
-         "(Ljava/lang/String;)Ljava/lang/String;", PBXRET_OBJ, (void *)impl_request_run},
-        {"com/roblox/universalapp/messagebus/RequestHandlerRaw", "run",
-         "(Ljava/lang/String;)Ljava/lang/String;", PBXRET_OBJ, (void *)impl_request_run},
-        {"com/roblox/engine/jni/memstorage/Callback", "onItemSet",
-         "(Ljava/lang/String;)V", PBXRET_VOID, (void *)impl_mem_onitem},
-        {"com/roblox/universalapp/messagebus/RawCallback", "runTrace",
-         "(Ljava/lang/String;)V", PBXRET_VOID, (void *)impl_trace_run},
-        {"pbx/TraceCallback", "run",
-         "(Ljava/lang/String;)V", PBXRET_VOID, (void *)impl_trace_run},
-    };
-    for (size_t i = 0; i < sizeof impls / sizeof impls[0]; i++)
-        pbx_jni_register(&impls[i]);
 
 #define SYM(n) dlsym(handle, "Java_com_roblox_protocols_webview_WebViewProtocol_" n)
     NoArgStrFn get_name = (NoArgStrFn)SYM("getProtocolName");

@@ -163,10 +163,22 @@ static jobject env_str(const char *name, const char *dflt) {
     return (jobject)pbx_obj_new_string((v && *v) ? v : dflt);
 }
 
+/* A dynamic request (the Play button's launch message or a server-list deep
+ * link, queued in launch.c / browser.c) wins over the PBX_JOIN_* environment.
+ * A getter with no environment to fall back to answers NULL - which is what
+ * the real client passes when it has no value. */
+static jobject req_or_env(const char *reqval, const char *envname) {
+    if (g_req_valid && reqval && *reqval)
+        return (jobject)pbx_obj_new_string(reqval);
+    return envname ? env_str(envname, "") : NULL;
+}
+
 /* ---- StartGameParams getters ----
  * The engine does not read the params object's *fields*: it resolves an
  * autovalue getter per member (GetMethodID + Call*Method), so each one is
- * served here.  Values come from the PBX_JOIN_* environment. */
+ * served here.  Values come from a dynamic request when there is one (the Play
+ * button's launch message or a server-list deep link, see launch.c), else from
+ * the PBX_JOIN_* environment. */
 static jobject jg_surface(JNIEnv *e, jobject s, const jvalue *a) {
     (void)e; (void)s; (void)a;
     return pbx_app_surface();
@@ -189,6 +201,7 @@ static jlong jg_placeId(JNIEnv *e, jobject s, const jvalue *a) {
 
 static jlong jg_userId(JNIEnv *e, jobject s, const jvalue *a) {
     (void)e; (void)s; (void)a;
+    if (g_req_valid && g_req.user_id > 0) return (jlong)g_req.user_id;
     return (jlong)env_long("PBX_JOIN_USER", 0);
 }
 
@@ -220,17 +233,17 @@ static jobject jg_gameId(JNIEnv *e, jobject s, const jvalue *a) {
 
 static jobject jg_accessCode(JNIEnv *e, jobject s, const jvalue *a) {
     (void)e; (void)s; (void)a;
-    return env_str("PBX_JOIN_ACCESS_CODE", "");
+    return req_or_env(g_req.access_code, "PBX_JOIN_ACCESS_CODE");
 }
 
 static jobject jg_linkCode(JNIEnv *e, jobject s, const jvalue *a) {
     (void)e; (void)s; (void)a;
-    return env_str("PBX_JOIN_LINK_CODE", "");
+    return req_or_env(g_req.link_code, "PBX_JOIN_LINK_CODE");
 }
 
 static jobject jg_launchData(JNIEnv *e, jobject s, const jvalue *a) {
     (void)e; (void)s; (void)a;
-    return env_str("PBX_JOIN_LAUNCH_DATA", "");
+    return req_or_env(g_req.launch_data, "PBX_JOIN_LAUNCH_DATA");
 }
 
 static jobject jg_username(JNIEnv *e, jobject s, const jvalue *a) {
@@ -240,12 +253,27 @@ static jobject jg_username(JNIEnv *e, jobject s, const jvalue *a) {
     return (jobject)pbx_obj_new_string((v && *v) ? v : "PenguinBlox");
 }
 
-/* callId / eventId / gameJoinContext / isoContext / joinAttemptId /
- * joinAttemptOrigin / referralPage: the client passes NULL when it has no
- * value, and the engine fills in what it needs. */
+/* callId / eventId / gameJoinContext / isoContext / referralPage: the client
+ * passes NULL when it has no value, and the engine fills in what it needs. */
 static jobject jg_null(JNIEnv *e, jobject s, const jvalue *a) {
     (void)e; (void)s; (void)a;
     return NULL;
+}
+
+/* Carried by the launch message (launch.c) or the deep link when it has one. */
+static jobject jg_joinAttemptId(JNIEnv *e, jobject s, const jvalue *a) {
+    (void)e; (void)s; (void)a;
+    return req_or_env(g_req.join_attempt_id, NULL);
+}
+
+static jobject jg_joinAttemptOrigin(JNIEnv *e, jobject s, const jvalue *a) {
+    (void)e; (void)s; (void)a;
+    return req_or_env(g_req.join_attempt_origin, NULL);
+}
+
+static jobject jg_reservedCode(JNIEnv *e, jobject s, const jvalue *a) {
+    (void)e; (void)s; (void)a;
+    return req_or_env(g_req.reserved_code, NULL);
 }
 
 #define J(N, S, R, F) { JOIN_CLS, N, S, R, (void *)(F) }
@@ -269,10 +297,11 @@ static const PbxJniImpl k_join_impls[] = {
     J("eventId", "()Ljava/lang/String;", PBXRET_OBJ, jg_null),
     J("gameJoinContext", "()Ljava/lang/String;", PBXRET_OBJ, jg_null),
     J("isoContext", "()Ljava/lang/String;", PBXRET_OBJ, jg_null),
-    J("joinAttemptId", "()Ljava/lang/String;", PBXRET_OBJ, jg_null),
-    J("joinAttemptOrigin", "()Ljava/lang/String;", PBXRET_OBJ, jg_null),
+    J("joinAttemptId", "()Ljava/lang/String;", PBXRET_OBJ, jg_joinAttemptId),
+    J("joinAttemptOrigin", "()Ljava/lang/String;", PBXRET_OBJ, jg_joinAttemptOrigin),
     J("referralPage", "()Ljava/lang/String;", PBXRET_OBJ, jg_null),
-    J("reservedServerAccessCode", "()Ljava/lang/String;", PBXRET_OBJ, jg_null),
+    J("gameIdToExclude", "()Ljava/lang/String;", PBXRET_OBJ, jg_null),
+    J("reservedServerAccessCode", "()Ljava/lang/String;", PBXRET_OBJ, jg_reservedCode),
 };
 #undef J
 

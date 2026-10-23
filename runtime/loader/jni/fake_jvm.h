@@ -132,21 +132,39 @@ int pbx_join_field_bool(PbxFieldId *f, jboolean *out);
 int pbx_join_armed(void);
 int pbx_join_start(void *handle);
 
-/* A join request parsed from a `roblox://experiences/start?...` deep link
- * (the in-app browser's server-list Join). The loader starts the game as soon
- * as the page hands one over. */
+/* A join request from the app shell (the Play button's launch message, see
+ * launch.c) or from the in-app browser (a `roblox://experiences/start?...`
+ * deep link, browser.c). The loader starts the game as soon as one arrives. */
 typedef struct PbxJoinRequest {
     long place_id;
     long universe_id;
+    long user_id;
     char game_instance_id[128];
     char join_attempt_id[128];
     char join_attempt_origin[64];
     char launch_data[256];
+    char access_code[64];
+    char link_code[64];
+    char reserved_code[128];
 } PbxJoinRequest;
 
 int pbx_join_start_request(void *handle, const PbxJoinRequest *req);
 void pbx_join_register(void);
 jobject pbx_app_surface(void);
+
+/* The app shell's Play button (launch.c): subscribe to the launch message the
+ * Java ExperienceProtocol would have received, and queue its payload as a join
+ * request. pbx_launch_on_payload() is the entry point webview.c's RawCallback
+ * handler forwards to; it returns 1 when it claims the payload. */
+void pbx_launch_init(void *handle);
+int pbx_launch_take(PbxJoinRequest *out);
+int pbx_launch_on_payload(const char *json);
+
+/* Tiny JSON reader over the engine's bus payloads (webview.c), shared with
+ * launch.c. String members are malloc'd; nested lookups work. */
+const char *pbx_json_find_value(const char *json, const char *key);
+char *pbx_json_get_string(const char *json, const char *key);
+long pbx_json_get_long(const char *json, const char *key, long dflt);
 
 /* ---- native method registry (RegisterNatives + bootstrap dlsym) ---- */
 typedef struct PbxNative {

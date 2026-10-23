@@ -478,11 +478,36 @@ Boot logs `nativeInitClientSettings(settings=1387777B, overrides=2B, sig=88B) ok
 
 ## Joining a game
 
-Clicking a game in the home page does not start a join in this runtime: the
-button's `onActivated` runs Java-side and calls
-`NativeGLInterface.nativeAppBridgeV2StartGameWithParam(params)`, and no Java
-click is being delivered. The loader plays Java instead, so the join is driven
-from the command line:
+**The blue Play button on the experience page starts the game.** It does not
+call Java: the app shell publishes a launch request on the message bus under
+the id returned by the native `JNIExperienceProtocol.getLaunchId()` — a
+constant, `Game.launch`. On Android the Java class `Lcm/a;`
+(ExperienceProtocol) is the only subscriber; it parses the JSON and drives
+`sg/p → ExperienceSession → wh/h0.C → nativeAppBridgeV2StartGameWithParam`.
+The fake JVM never runs that class, so the publish used to land on an empty
+bus and the button did nothing at all — no JNI call, no HTTP request, not even
+a log line.
+
+The loader plays that subscriber (`runtime/loader/jni/launch.c`): it subscribes
+with `MessageBus.doSubscribeRaw` at boot and queues every payload as a join
+request, which the main loop drains through the same path as a deep link:
+
+```
+[launch] subscribed Game.launch (conn=0x…)
+[launch] request: {"placeId":4924922222,"joinAttemptOrigin":"ExperienceDetailsPage","joinAttemptId":"14905268-…"}
+[launch] queued join: place=4924922222 user=0 instance=(any)
+[join] nativeAppBridgeV2StartGameWithParam(placeId=4924922222, userId=0, universe=0) -> 1
+```
+
+The payload carries `placeId`, `joinAttemptId` and `joinAttemptOrigin` (the
+page the click came from) — no user id and no universe, so the joining account
+comes from the session. The subscription is independent of `PBX_WEBVIEW`: it is
+registered from `bootstrap.c` next to `pbx_webview_init()`, and the message
+reaches the same handler whether the engine resolves the callback on our own
+`pbx/LaunchCallback` class or on `RawCallback`.
+
+A join can also be started from the command line — that is how scripted runs
+and boot-time joins work:
 
 ```sh
 ./pbx join 1818                       # straight into the place (deeplink-style)
@@ -557,7 +582,8 @@ A run that opens the server list looks like this on stderr:
 **Join on the server list.** Clicking *Join* in that page does not navigate
 the app: the page emits a `roblox://experiences/start?placeId=…` deep link.
 The loader parses it (`placeId`, `gameInstanceId`, `joinAttemptId`,
-`joinAttemptOrigin`) and starts the game through the very same
+`joinAttemptOrigin`, `launchData`, `accessCode`, `linkCode`,
+`reservedServerAccessCode`) and starts the game through the very same
 `nativeAppBridgeV2StartGameWithParam` call as `./pbx join`, instead of handing
 it to `xdg-open` (which merely opened a browser on the Roblox homepage):
 
@@ -750,14 +776,13 @@ The offsets are per engine build; re-run the tool after changing
 
 ## Known limitations
 
-* **Joining is loader-driven, not click-driven.** Clicks do reach the engine
-  (the shell navigates normally), but the shell's **Join** button does not start
-  a game: on Android that button builds a `StartGameParams` and launches the
-  *game* activity through Java (`startActivity`), and the fake JVM has no
-  activity stack, so the request has nowhere to go. A game is started with
-  `./pbx join <placeId> [universe=N]`, which hands the engine the same params
-  object the button would have (see *Joining a game*). This is the supported
-  join route.
+* **The server instance is not forwarded.** Both join requests can *name* one —
+  the Play button's launch payload and the server-list deep link carry a
+  `gameInstanceId` — but `StartGameParams` has no instance field, so the engine
+  matchmakes into the place instead of joining that exact server. A join can
+  also be started from the command line, `./pbx join <placeId> [universe=N]
+  [access-code=…]`, which hands the engine the same params object (see
+  *Joining a game*).
 * **Fast flags are still resolved from the settings document, not from Java.**
   The engine's Java-side flag provider is empty
   (`NativeFlagsInitResult.<init>(I)` is not implemented), so runtime FFlag

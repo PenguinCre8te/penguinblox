@@ -141,6 +141,7 @@ add_executable(penguinblox-loader
   loader/jni/input.c
   loader/jni/textinput.c
   loader/jni/webview.c
+  loader/jni/launch.c
   loader/browser.c
   loader/overlay.c
   loader/window/x11.c
