@@ -83,9 +83,7 @@ or directly:
 ./pbx status | clean
 ```
 
-A pre-placed `com.roblox.client_*.apk` in the repository root is used as-is, so
-`make` does not download anything when the APK is already there. Otherwise the
-APK is fetched via the APKMirror URL in `config/config.toml`, then by scraping
+The APK is fetched via the APKMirror URL in `config/config.toml`, then by scraping
 the APKMirror release page for a fresh key, then from `$PBX_APK_URL`.
 
 ### Requirements

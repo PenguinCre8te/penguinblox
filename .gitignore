@@ -1,13 +1,6 @@
 # PenguinBlox
-#
-# Pipeline output, secrets and machine-specific files stay out of git.
-#
-# NOTE: this file only affects *untracked* files.  Anything already committed
-# keeps being tracked until it is removed from the index, e.g.
-#     git rm -r --cached workspace build logs __pycache__
-# (that leaves the files on disk).  See the README for the full list.
 
-# ── Secrets ──────────────────────────────────────────────────────────────────
+# Secrets 
 # Live Roblox session cookie + per-install tracking id.  workspace/data/auth is
 # chmod 700 and these values must never be committed.
 workspace/data/auth/
@@ -19,43 +12,39 @@ browsertrackerid.txt
 *.cookie
 *.token
 
-# ── Pipeline output ──────────────────────────────────────────────────────────
-# Everything ./pbx generates: cached + extracted APK, the patched engine, the
-# compat dir, the built loader, fake Android data dirs and client settings.
+# Pipeline output
 /workspace/
 
-# ── Build tree ───────────────────────────────────────────────────────────────
+# Build tree
 /build/
 CMakeCache.txt
 CMakeFiles/
 cmake_install.cmake
 compile_commands.json
 
-# ── Diagnostics ──────────────────────────────────────────────────────────────
+# Diagnostics 
 /logs/
 *.log
 
-# ── APKs (large binaries: fetched, extracted, or hand-placed) ────────────────
-# Fetch with `./pbx fetch`; do not commit ~230 MB blobs.  To keep the
-# pre-placed root APK, add an exception (e.g. "!com.roblox.client_*.apk") below.
+# APKs (large binaries: fetched, extracted, or hand-placed) 
 *.apk
 
-# ── Engine scratch / caches (created at runtime) ─────────────────────────────
+#Engine scratch / caches (created at runtime)
 /http/
 /sounds/
 /videos/
 
-# ── Python ───────────────────────────────────────────────────────────────────
+# Python
 __pycache__/
 *.py[cod]
 *.egg-info/
 .venv/
 venv/
 
-# ── Downloaded tooling ───────────────────────────────────────────────────────
+# Downloaded tooling
 *.whl
 
-# ── Editors / OS ─────────────────────────────────────────────────────────────
+# Editors / OS
 .vscode/
 .idea/
 *.swp
