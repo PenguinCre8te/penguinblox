@@ -90,6 +90,7 @@ the APKMirror release page for a fresh key, then from `$PBX_APK_URL`.
 * `cmake`, a C/C++ compiler, `python3`, `zlib`, `libwayland-client`
 * an EGL/GLES driver (Mesa is fine; the Adreno `msm` driver is what the
   reference machine uses)
+* for audio output: `libpulse` (`libpulse-simple` pkg-config module)
 * for X11: `libX11` + Xwayland or a real X server
 
 ## Architecture
@@ -110,6 +111,7 @@ the APKMirror release page for a fresh key, then from `$PBX_APK_URL`.
    jni/webview.c    Java side of the WebView message bus
    browser.c        embedded-browser plumbing (socketpair, cookie push)
    jni/input.c      window events -> engine input natives
+   jni/audio.c      org.fmod.AudioDevice -> PulseAudio (game audio)
    window/wayland.c xdg-shell + xdg-decoration + wl_seat + wl_egl_window
                     + fractional-scale/viewporter   compat_gen (symlinks)
    window/x11.c     X11 fallback: WM hints + pointer/key events
@@ -299,6 +301,46 @@ engine re-reads the geometry, re-lays-out and redraws at the new size.
 exercised on a scale-1 desktop, and `PBX_TEST_RESIZE="<sec>:fullscreen"` (or
 `"<sec>:<W>x<H>"`) forces a resize without a mouse. `PBX_TRACE_ANW=1` logs the
 geometry handoff.
+
+## Audio
+
+The APK ships no audio library. FMOD is linked into `libroblox.so`, and on
+Android its output goes through one of two platform paths, both reached by
+calling into the Java half (`org/fmod/FMOD`, `org/fmod/AudioDevice`):
+
+* **AAudio** (`libaaudio.so`, API 26+) — preferred on modern devices;
+* **`android.media.AudioTrack`**, wrapped by `org.fmod.AudioDevice`.
+
+The runtime takes the second: AAudio is a *platform* library that an APK never
+ships, so the loader answers `FMOD.supportsAAudio() = false` and implements
+`AudioDevice` over PulseAudio (`runtime/loader/jni/audio.c`). `checkInit()`
+returns true (on the device it is just `gContext != null`, i.e.
+`FMOD.init(Context)` ran) and `supportsLowLatency()` returns false.
+
+```
+[audio] AudioDevice.init channels=2 rate=48000 frames=512 count=4
+        -> pulseaudio 17.0.0 (11520 bytes buffered)
+```
+
+`AudioDevice.write([BI)V` is the mixer's pacing clock, exactly like
+`AudioTrack.write`: it blocks until the sink has room, so no extra thread or
+ring buffer is involved. The stream is PCM16 at the engine's requested rate and
+channel count (stereo 48 kHz in practice) with a 60 ms target latency. If
+PulseAudio cannot be reached, the loader logs `pa_simple_new failed` once and
+FMOD keeps rendering silently.
+
+`pactl list sink-inputs` should show the loader's stream while a game is
+running:
+
+```
+Sink Input #231
+        Sample Specification: s16le 2ch 48000Hz
+        Corked: no
+                application.name = "PenguinBlox"
+```
+
+The OpenSLES and OpenMAX AL shims remain silent no-ops — nothing on the
+bring-up path uses them.
 
 ## Engine HTTP
 
@@ -823,8 +865,10 @@ The offsets are per engine build; re-run the tool after changing
   (see *Web pages*); the app window shows the engine's empty overlay only until
   the page is reported closed. There is no embedded browser and no JS↔native
   bridge, so pages cannot call back into the client.
-* **Audio is stubbed** (OpenSLES/OpenMAXAL return valid, silent objects); FMOD
-  reports `FMOD_RESULT:28/51/67` throughout and mediaNDK video is stubbed.
+* **Audio output uses PulseAudio through FMOD's Java `AudioDevice` path** (see
+  *Audio*); the OpenSLES/OpenMAX AL shims are still silent no-ops, and mediaNDK
+  video is stubbed. FMOD may still log `FMOD_RESULT:28/51/67` for platform paths
+  it probes but does not use.
 * **A few assets are unresolved in the log** but do not affect bring-up:
   `LocalStorageManager is not available` (the Java-side app-storage protocol
   handler is not implemented; the browser tracker id that would live there is

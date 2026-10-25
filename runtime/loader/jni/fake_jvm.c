@@ -1274,6 +1274,7 @@ void pbx_jni_init(JavaVM **out_vm, JNIEnv **out_env) {
         init_invoke();
         register_common_impls();
         pbx_app_params_register();
+        pbx_audio_init();
         /* C mode: JavaVM* points at a JavaVM (which itself points at the
          * invoke table); JNIEnv* points at a JNIEnv (pointer to iface). */
         g_vm = calloc(1, sizeof *g_vm);

@@ -583,6 +583,40 @@ use `PT_DYNAMIC`, not sections.
     *identical* to a fresh boot — the drop was never in the shim or the
     subscriber dispatch.
 
+**P14 — audio output: FMOD's Java AudioDevice over PulseAudio — done**
+ 1. Symptom: no game audio was audible and the client only offered
+    **NoSound Driver** as the output device. `PBX_TRACE_JNI=1` showed the
+    engine calling `org/fmod/FMOD.checkInit()Z`,
+    `org/fmod/FMOD.supportsAAudio()Z`, `org/fmod/AudioDevice.<init>()V` and
+    `org/fmod/AudioDevice.init(IIII)Z`; the fake JVM answered 0 to all of
+    them, so every FMOD output backend failed and it fell back to NoSound.
+ 2. Reverse engineering: FMOD is linked **into `libroblox.so`** — no
+    `libfmod.so` ships in the APK. Its Java half is in `classes.dex`:
+    `checkInit()` = `gContext != null`; `supportsAAudio()` =
+    `Build.VERSION.SDK_INT >= 27`; `AudioDevice.init(IIII)Z` takes
+    `(channels, sampleRate, framesPerBuffer, bufferCount)`, allocates an
+    `AudioTrack` with `getMinBufferSize` + PCM16 and starts it;
+    `write([BI)V` = `mTrack.write(data, 0, len)`; `close()` = `stop()` +
+    `release()`. AAudio is the *platform* library `libaaudio.so` (resolved
+    with `dlopen` at run time), never an APK payload, so it cannot work here
+    as-is.
+ 3. Fix (`runtime/loader/jni/audio.c`, registered from `pbx_jni_init`):
+    - `checkInit() = true`, `supportsAAudio() = false`,
+      `supportsLowLatency() = false` → FMOD selects the Java `AudioTrack`
+      path instead of looking for AAudio;
+    - `AudioDevice` is backed by `pa_simple` (`libpulse-simple`): `init`
+      opens PCM16 playback at the requested rate/channels with a 60 ms
+      target buffer, `write` blocks exactly like `AudioTrack.write` (that
+      blocking is the mixer's pacing clock, so no extra thread or ring buffer
+      is needed), `close` frees the stream;
+    - `getOutputSampleRate` / `getOutputBlockSize` answer 48000 / 512 if a
+      future build asks natively.
+ 4. ✅ *Accept:* game audio is audible; `pactl list sink-inputs` shows an
+    uncorked `s16le 2ch 48000Hz` stream owned by `PenguinBlox`; the loader
+    logs `[audio] AudioDevice.init … -> pulseaudio …` and no `NoSound`
+    fallback. If PulseAudio is unreachable the loader logs
+    `pa_simple_new failed` once and the engine keeps rendering silently.
+
 ## 7. Risks & mitigations
 
 | Risk | Mitigation |
@@ -590,7 +624,7 @@ use `PT_DYNAMIC`, not sections.
 | glibc/bionic semantic differences in hot libc paths (`pthread_*` layout, `mmap` flags, `sigaction`) | ABI-level compatible on aarch64 for public APIs; `check_compat` + symbol-level run-time logging; wrap only where proven broken |
 | BIND_NOW hard-fails on first missing symbol | `check_compat.py` is a hard gate before run; shims grown in response |
 | Engine expects Android EGL extensions / `EGL_ANDROID_*` | Wrapper can advertise/alias extension strings; Mesa fallback; log `eglQueryString` diffs |
-| Engine hard-requires real audio/video codecs | Fail soft: OpenSLES returns valid vtables with drained queues; mediandk returns `AMEDIA_ERROR_UNKNOWN` → engine should fall back |
+| Engine hard-requires real audio/video codecs | Audio output goes through FMOD's Java `AudioDevice` over PulseAudio (P14); OpenSLES/OpenMAX AL stay silent vtables; mediandk returns `AMEDIA_ERROR_UNKNOWN` → engine should fall back |
 | APKMirror key expiry / HTML churn | Local APK is P0 source; direct URL + scrape fallback + `$PBX_APK_URL` override |
 | Fake-JNI surface is 555 natives wide | Registry defaults are safe (0/NULL) and *logged*; fix only what the bring-up path touches |
 | Storage: ~234 MB APK + 111 MB .so + extracted assets | Selective extract (arm64 libs + assets only); patched copy reflinked |

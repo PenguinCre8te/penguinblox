@@ -165,6 +165,11 @@ int pbx_bootstrap_game_did_leave_tick(void);
  * request. pbx_launch_on_payload() is the entry point webview.c's RawCallback
  * handler forwards to; it returns 1 when it claims the payload. */
 void pbx_launch_init(void *handle);
+
+/* Audio output: the org.fmod.AudioDevice half of the engine's audio path,
+ * backed by PulseAudio (audio.c). Register the fake methods before boot. */
+void pbx_audio_init(void);
+
 int pbx_launch_take(PbxJoinRequest *out);
 int pbx_launch_on_payload(const char *json);
 

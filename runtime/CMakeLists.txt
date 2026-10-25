@@ -33,6 +33,8 @@ pkg_check_modules(X11 REQUIRED x11)
 # FreeType draws the IME text overlay (the engine leaves a focused TextBox's
 # glyphs to the platform, so the loader has to render them).
 pkg_check_modules(FREETYPE REQUIRED freetype2)
+# Audio output for FMOD's Java AudioDevice path (loader/jni/audio.c).
+pkg_check_modules(PULSE REQUIRED libpulse-simple)
 
 # ---- wayland protocol code generation ----
 # xdg-shell (window), xdg-decoration (titlebar), viewporter + fractional-scale
@@ -142,6 +144,7 @@ add_executable(penguinblox-loader
   loader/jni/textinput.c
   loader/jni/webview.c
   loader/jni/launch.c
+  loader/jni/audio.c
   loader/browser.c
   loader/overlay.c
   loader/window/x11.c
@@ -162,10 +165,12 @@ target_include_directories(penguinblox-loader PRIVATE
   ${JNI_INCLUDE_DIR}/linux
   ${WAYLAND_INCLUDE_DIRS}
   ${X11_INCLUDE_DIRS}
+  ${PULSE_INCLUDE_DIRS}
   ${FREETYPE_INCLUDE_DIRS})
 target_link_libraries(penguinblox-loader PRIVATE
   android dl pthread m
-  ${WAYLAND_LIBRARIES} ${X11_LIBRARIES} ${FREETYPE_LIBRARIES})
+  ${WAYLAND_LIBRARIES} ${X11_LIBRARIES} ${PULSE_LIBRARIES}
+  ${FREETYPE_LIBRARIES})
 target_link_directories(penguinblox-loader PRIVATE
   ${WAYLAND_LIBRARY_DIRS} ${X11_LIBRARY_DIRS})
 
