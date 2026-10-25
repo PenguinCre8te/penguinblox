@@ -104,7 +104,8 @@ native type (`wl_egl_window*` on Wayland, `Window` on X11) before forwarding to 
 ```
 penguinblox/
 ├── plan.md                    # this file
-├── README.md                  # build/run/troubleshoot doc
+├── README.md                  # introduction + build/run instructions
+├── implementation.md          # architecture, config, RE notes, troubleshooting
 ├── Makefile                   # ENTRY POINT: make fetch|extract|patch|build|check|run|all
 ├── pbx                        # thin CLI wrapper (./pbx run, ./pbx fetch …)
 ├── config/config.toml         # apk sources, window size, backend, dirs
@@ -218,14 +219,15 @@ use `PT_DYNAMIC`, not sections.
 1. Touch/pointer/keyboard mapping (touch-first game → synthesize motion events; then
    `wl_touch`), audio check (OpenSLES stubs → optional PipeWire backend later),
    mediandk video (stubs → real only if login/videos require it), input focus, crash
-   watchdog + `logs/` rotation, README troubleshooting matrix.
+   watchdog + `logs/` rotation, implementation.md troubleshooting matrix.
 2. ✅ *Accept (input):* a synthetic tap on the connection-error dialog's Retry
    button produces the app's own "Retry in: 2" countdown. The two facts the
    mapping rests on are taken from the client DEX (`Lmk/e;->onTouch`): the action
    argument is the engine's own state code (0 Begin / 1 Change / 2 End), not the
    raw `MotionEvent` action, and every coordinate is divided by the display
    density before it is handed over (`PBX_INPUT_SCALE`, default `1/dpiScale`).
-3. ✅ *Accept (docs):* `README.md` (quickstart, architecture, config reference,
+3. ✅ *Accept (docs):* `README.md` (introduction, build/run) and
+   `implementation.md` (architecture, config reference,
    troubleshooting matrix, known limitations); `./pbx status|clean` added.
    Verification harness: `./pbx shot` (on-demand PNG of the rendered frame),
    `PBX_DUMP_FRAME` + `PBX_DUMP_AT` + `PBX_DUMP_CROP` (per-frame pixel hashes)
@@ -265,7 +267,8 @@ use `PT_DYNAMIC`, not sections.
 3. Fixed at the call-site level:
    * the session cookie is pushed into the engine's `CookieJar` the way the Java
      shell does it (`nativeSetMultipleCookies`), from `PBX_COOKIE_FILE`
-     (default `workspace/data/auth/roblosecurity.txt`); *see* README "Logging in";
+     (default `workspace/data/auth/roblosecurity.txt`); *see*
+     implementation.md "Logging in";
    * `./pbx login [value|--file export]` imports a `.ROBLOSECURITY` value
      (bare, header, `Cookie:` line, EditThisCookie JSON, or Netscape
      `cookies.txt`), verifies it against
@@ -488,7 +491,7 @@ use `PT_DYNAMIC`, not sections.
     can pin an older channel (`dms`, `mem`, `all`) for debugging. Other
     loader-side flags for this work: `PBX_WEBVIEW`, `PBX_WEBVIEW_KEEP`,
     `PBX_BROWSER_AUTOCLOSE`, `PBX_BROWSER_UA`, `PBX_BROWSER_SNAPSHOT`,
-    `PBX_BROWSER_DUMP_DOM`, `PBX_TRACE_BUS` (see README).
+    `PBX_BROWSER_DUMP_DOM`, `PBX_TRACE_BUS` (see implementation.md).
  10. The browser's own confirmation is independent of the bus: the
     `challengeCompleted` page callback closes the embedded window 1.5 s after
     the bare `/challenge/cdn/hybrid` navigation
@@ -540,7 +543,7 @@ use `PT_DYNAMIC`, not sections.
     `[join] nativeAppBridgeV2StartGameWithParam(…) -> 1` →
     `onGameLoaded … placeId:4924922222`, and the world renders.
     `gameInstanceId` is still not forwarded (`StartGameParams` exposes no
-    instance field) — kept as a known limitation in the README.
+    instance field) — kept as a known limitation in implementation.md.
 
 **P13 — leaving a game returns to a live app shell — done**
  1. Symptom: after leaving a game (menu → Leave → confirm) the Home page kept
@@ -631,8 +634,9 @@ use `PT_DYNAMIC`, not sections.
 
 ## 8. Docs deliverables
 
-- `README.md`: quickstart (`make run`), architecture summary, config reference,
+- `README.md`: short introduction, requirements and build/run commands.
+- `implementation.md`: architecture summary, config reference,
   troubleshooting table (symbol-not-found → run `make check`; black window →
   `WAYLAND_DEBUG=1`/`logs/jni_unimplemented.log`; EGL errors → `MESA_GL_VERSION_OVERRIDE`
-  notes; cache reset → `make clean`).
+  notes; cache reset → `make clean`), reverse-engineering notes.
 - Every tool supports `--verbose`; all phases log to `logs/pbx-<phase>.log`.

@@ -141,7 +141,7 @@ char *pbx_session_cookies(void) {
 
     if (!file_explicit) {
         /* Conventional location, so `./pbx run` works once the session has been
-         * dropped there (see README "Logging in"); absent is not an error. */
+         * dropped there (see implementation.md "Logging in"); absent is not an error. */
         const char *root = getenv("PBX_ROOT");
         if (root && *root) {
             snprintf(default_path, sizeof default_path,

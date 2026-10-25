@@ -11,7 +11,7 @@ descriptor that a constructor fills in with
     bl   <FLog register>
 
 and every log site re-reads that word and skips the message unless its low
-byte is >= 6 (see `README.md` → *Engine diagnostics*).  The default is 0x0300
+byte is >= 6 (see `implementation.md` → *Engine diagnostics*).  The default is 0x0300
 (off) for the categories the engine ships quiet and 0x0406 (on) for the ones
 it ships verbose, so a quiet category can be flipped on at runtime with
 
