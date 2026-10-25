@@ -152,6 +152,14 @@ int pbx_join_start_request(void *handle, const PbxJoinRequest *req);
 void pbx_join_register(void);
 jobject pbx_app_surface(void);
 
+/* bootstrap.c: remember the libroblox handle at dlopen so engine-thread
+ * callbacks (fake_jvm.c's gameDidLeave) can queue work, and replay the
+ * PauseGame + app-surface handoff the Android framework would do after a
+ * game tears down (drained from the loader's main loop). */
+void pbx_bootstrap_set_lib(void *handle);
+void pbx_bootstrap_game_did_leave(void);
+int pbx_bootstrap_game_did_leave_tick(void);
+
 /* The app shell's Play button (launch.c): subscribe to the launch message the
  * Java ExperienceProtocol would have received, and queue its payload as a join
  * request. pbx_launch_on_payload() is the entry point webview.c's RawCallback

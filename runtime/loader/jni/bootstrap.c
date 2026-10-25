@@ -9,9 +9,11 @@
 #include <jni.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <pthread.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "fake_jvm.h"
@@ -670,19 +672,17 @@ int pbx_bootstrap(void *handle, int level, const char *version) {
  * SurfaceHolder.Callback.surfaceChanged, so re-issuing the call with the same
  * (fake) Surface — whose ANativeWindow now reports the new size — is the
  * faithful equivalent. Costs a few microseconds and only runs on resize. */
-int pbx_bootstrap_notify_surface(void *handle) {
+static int update_surface(void *handle, const char *variant) {
     if (!handle) return -1;
     JNIEnv *env = pbx_jni_env();
     jclass gl = boot_class(env, "com/roblox/engine/jni/NativeGLInterface");
     if (!gl) return -1;
 
     typedef void (*Fn)(JNIEnv *, jclass, jobject, jobject);
-    /* Prefer the Game variant while a game is running: that is the surface the
-     * renderer is actually drawing into after a join. */
-    int in_game = pbx_join_armed();
-    const char *name = in_game
-        ? "Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2UpdateSurfaceGameWithPlatformParams"
-        : "Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2UpdateSurfaceAppWithPlatformParams";
+    char name[160];
+    snprintf(name, sizeof name,
+             "Java_com_roblox_engine_jni_NativeGLInterface_native"
+             "AppBridgeV2UpdateSurface%sWithPlatformParams", variant);
     Fn fn = (Fn)req_sym(handle, name, 1);
     if (!fn) return -1;
 
@@ -690,8 +690,143 @@ int pbx_bootstrap_notify_surface(void *handle) {
     jobject pp = (jobject)pbx_obj_new("com/roblox/engine/jni/model/PlatformParams");
     fn(env, gl, surface, pp);
     if ((*env)->ExceptionCheck(env)) {
-        fprintf(stderr, "[boot] exception after resize surface update\n");
+        fprintf(stderr, "[boot] exception after %s surface update\n", variant);
         (*env)->ExceptionClear(env);
+    }
+    return 0;
+}
+
+int pbx_bootstrap_notify_surface(void *handle) {
+    /* Prefer the Game variant while a game is running: that is the surface the
+     * renderer is actually drawing into after a join. */
+    return update_surface(handle, pbx_join_armed() ? "Game" : "App");
+}
+
+/* ---- app restoration after leaving a game ---------------------------------
+ *
+ * When a game session ends the engine calls gameDidLeave (fake_jvm.c). The
+ * real client's Java shell answers it with ExperienceSession.finishGame ->
+ * wh/h0.j -> wh/y, which posts onto the game shell's executor: stopDataModel
+ * (wh/h0.E) + nativeAppBridgeV2LeaveGame; the fragment removal's
+ * surfaceDestroyed adds nativeAppBridgeV2PauseGame, and the app view's
+ * surfaceChanged re-runs nativeAppBridgeV2UpdateSurfaceAppWithPlatformParams.
+ * Skipping the LeaveGame/PauseGame half leaves the app shell without input:
+ * taps are forwarded (the per-kind gates stay populated) but go nowhere, while
+ * rendering and resize keep working. We replay the sequence here - the
+ * LeaveGame/PauseGame pair on a detached worker (the client posts them to an
+ * executor; running LeaveGame inline on any single thread deadlocks), the
+ * surface re-handoff from the loader's main loop, which owns all object-model
+ * work. */
+static void *g_lib;
+static volatile int g_leave_pending;
+static volatile int g_leave_worker_done;
+static volatile int g_leave_surface_done;
+static volatile long g_leave_at_ns;
+
+void pbx_bootstrap_set_lib(void *handle) {
+    if (handle) g_lib = handle;
+}
+
+void pbx_bootstrap_game_did_leave(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    g_leave_at_ns = now.tv_sec * 1000L + now.tv_nsec / 1000000L;
+    g_leave_pending = 1;
+}
+
+/* LeaveGame on the real client is posted to the game shell's executor
+ * (wh/h0.j -> wh/y -> wh/h0.t = stopDataModel + nativeAppBridgeV2LeaveGame),
+ * never run inline on the callback thread - calling it from the loop thread
+ * deadlocks (it waits on the main thread, which is us). A detached worker
+ * plays that executor. */
+static void *leave_worker(void *arg) {
+    (void)arg;
+    JNIEnv *env = pbx_jni_env();
+    jclass gl = boot_class(env, "com/roblox/engine/jni/NativeGLInterface");
+    if (gl) {
+        typedef void (*Fn)(JNIEnv *, jclass);
+        /* Executor order: finishGame (ExperienceSession.D(true)) runs
+         * applicationForegrounded + h0(true) = gameBackgrounded +
+         * nativeOnExperienceSessionPause before posting LeaveGame; the
+         * framework's surfaceDestroyed adds PauseGame (wh/h0.z -> wh/h0.F).
+         * Skipping the foreground/pause pair leaves the app shell's input
+         * context dead after the game exits. */
+        static const char *const k_fns[] = {
+            "Java_com_roblox_engine_jni_NativeReportingInterface_"
+            "applicationForegrounded",
+            "Java_com_roblox_engine_jni_NativeReportingInterface_"
+            "gameBackgrounded",
+            "Java_com_roblox_engine_jni_NativeGLInterface_"
+            "nativeOnExperienceSessionPause",
+            "Java_com_roblox_engine_jni_NativeGLInterface_"
+            "nativeAppBridgeV2LeaveGame",
+            "Java_com_roblox_engine_jni_NativeGLInterface_"
+            "nativeAppBridgeV2PauseGame",
+        };
+        for (unsigned i = 0; i < sizeof k_fns / sizeof k_fns[0]; i++) {
+            Fn fn = (Fn)req_sym(g_lib, k_fns[i], 1);
+            if (!fn) continue;
+            fn(env, gl);
+            if ((*env)->ExceptionCheck(env)) {
+                fprintf(stderr, "[boot] exception after %s\n",
+                        strrchr(k_fns[i], '_') + 1);
+                (*env)->ExceptionClear(env);
+            }
+        }
+    }
+    g_leave_worker_done = 1;
+    return NULL;
+}
+
+int pbx_bootstrap_game_did_leave_tick(void) {
+    if (!g_lib) return 0;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long t = now.tv_sec * 1000L + now.tv_nsec / 1000000L;
+
+    /* The callback fires while the engine is still tearing the game down;
+     * give it a beat before the teardown calls, like the real client would
+     * (finishGame is not same-frame with the session end either). */
+    if (g_leave_pending && t - g_leave_at_ns >= 250) {
+        g_leave_pending = 0;
+        pthread_t th;
+        pthread_attr_t a;
+        pthread_attr_init(&a);
+        pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&th, &a, leave_worker, NULL) != 0)
+            fprintf(stderr, "[boot] leave worker spawn FAILED\n");
+        pthread_attr_destroy(&a);
+    }
+
+    /* Once the game is out, replay the app fragment's un-hide: the client's
+     * wh/a.P0(false) re-issues StartAppWithParams (wh/e.F) before the app
+     * surfaceChanged re-runs UpdateSurfaceApp — StartApp is what re-arms the
+     * app shell's input routing, so taps on Home die without it. Both calls
+     * go from the loop thread, which owns all object-model work. */
+    if (g_leave_worker_done && !g_leave_surface_done) {
+        g_leave_surface_done = 1;
+        JNIEnv *env = pbx_jni_env();
+        jclass gl = boot_class(env, "com/roblox/engine/jni/NativeGLInterface");
+        jclass activity = boot_class(env, "com/roblox/client/startup/MainGameActivity");
+        if (gl && activity) {
+            typedef void (*ObjFn)(JNIEnv *, jclass, jobject);
+            ObjFn start = (ObjFn)req_sym(
+                g_lib,
+                "Java_com_roblox_engine_jni_NativeGLInterface_"
+                "nativeAppBridgeV2StartAppWithParams", 1);
+            if (start) {
+                jobject params = (*env)->AllocObject(env, activity);
+                start(env, gl, params);
+                fprintf(stderr, "[boot] app restart (StartAppWithParams) after leave\n");
+                if ((*env)->ExceptionCheck(env)) {
+                    fprintf(stderr, "[boot] exception after app restart\n");
+                    (*env)->ExceptionClear(env);
+                }
+            }
+        }
+        update_surface(g_lib, "App");
+        fprintf(stderr, "[boot] app surface restored after gameDidLeave\n");
+        return 1;
     }
     return 0;
 }

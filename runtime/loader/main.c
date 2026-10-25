@@ -317,6 +317,7 @@ int main(int argc, char **argv) {
         return 4;
     }
     fprintf(stderr, "[loader] libroblox.so loaded\n");
+    pbx_bootstrap_set_lib(handle);
     if (getenv("PBX_PRINT_BASE")) {
         Dl_info di;
         void *anchor = dlsym(handle, "JNI_OnLoad");
@@ -374,6 +375,10 @@ int main(int argc, char **argv) {
              * close - the browser never saw it. One request per tick wins. */
             else if (pbx_launch_take(&jr)) pbx_join_start_request(handle, &jr);
         }
+        /* After the engine reports gameDidLeave, replay the framework's
+         * surfaceDestroyed(PauseGame) + app surfaceChanged so the app shell
+         * gets its input context back (jni/bootstrap.c). */
+        pbx_bootstrap_game_did_leave_tick();
         pbx_webview_probe_tick();
         /* `./pbx shot`: make the shell repaint so the next swap can be
          * captured — a pointer nudge each loop, plus one surface re-issue in

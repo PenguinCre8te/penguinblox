@@ -150,6 +150,8 @@ static int A(int action) {
     return (action >= 0 && action < 8) ? g.act[action] : action;
 }
 
+static int pbx_readable(const void *p);
+
 /* Diagnostic (trace only): how the engine re-scales our mouse coordinates.
  *
  * nativePassMouseMove/Button/Wheel do not use the coordinates as given. They
@@ -267,10 +269,7 @@ static void engine_sink(const PbxInputEvent *ev, void *user) {
         g.pointer_down = ev->pressed;
         if (g.mode & 1) do_touch(A(ev->pressed ? PBX_ACT_DOWN : PBX_ACT_UP), ev->x, ev->y, 0);
         if (g.mode & 2) do_mouse_button(ev->x, ev->y, ev->pressed, ev->button);
-        if (g.trace) {
-            static int probed;
-            if (!probed++) pbx_input_probe_gate();
-        }
+        if (g.trace) pbx_input_probe_gate();
         break;
 
     case PBX_EV_POINTER_WHEEL:
@@ -499,6 +498,18 @@ void pbx_input_probe_gate(void) {
     for (int off = 2384; off <= 2472; off += 8)
         fprintf(stderr, " [+%d]=%p", off, *(void **)(ctx + off));
     fprintf(stderr, "\n");
+    /* The mouse paths additionally route through the object at ctx+2656
+     * (scale/dispatch context, see pbx_input_engine_scale); dump its
+     * neighbourhood too - it is the other candidate that going null after a
+     * game would silently drop events. */
+    fprintf(stderr, "[input] ctx2");
+    for (int off = 2608; off <= 2680; off += 8)
+        fprintf(stderr, " [+%d]=%p", off, *(void **)(ctx + off));
+    fprintf(stderr, "\n");
+    /* Input dispatch routes through the global "conductor" at base+0x71a3100
+     * (0x23468fc: the pointer every input native consults after the per-kind
+     * gate). If it goes null the event is queued nowhere. */
+    fprintf(stderr, "[input] conductor=%p\n", *(void **)(base + 0x71a3100));
     static const int gates[] = {2408, 2424, 2464};
     for (unsigned i = 0; i < sizeof gates / sizeof gates[0]; i++) {
         void *v = *(void **)(ctx + gates[i]);
@@ -510,6 +521,25 @@ void pbx_input_probe_gate(void) {
             fprintf(stderr, "[input] gate ctx+%d = %p  <-- NULL GATE (events dropped)\n",
                     gates[i], v);
         }
+    }
+    /* Input dispatch walks a subscriber list off each gate (0x59e4af8:
+     * node = {+8 consume fn, +16 next, +32 must-be-non-null}). Dump it so
+     * "the app's subscriber vanished/stale after leave" is visible. */
+    static const int lgates[] = {2408, 2424, 2464};
+    for (unsigned i = 0; i < sizeof lgates / sizeof lgates[0]; i++) {
+        void *gate = *(void **)(ctx + lgates[i]);
+        if (!gate || !pbx_readable(gate)) continue;
+        fprintf(stderr, "[input] subs@+%d:", lgates[i]);
+        void *node = *(void **)((unsigned char *)gate + 8);
+        int n = 0;
+        while (node && pbx_readable(node) && n++ < 12) {
+            void *cond = pbx_readable((unsigned char *)node + 32)
+                       ? *(void **)((unsigned char *)node + 32) : NULL;
+            fprintf(stderr, " %p{fn=%p cond=%p}", node,
+                    *(void **)((unsigned char *)node + 8), cond);
+            node = *(void **)((unsigned char *)node + 16);
+        }
+        fprintf(stderr, "\n");
     }
     /* The context object holds a table of named guards (entry 0 is
      * "WindowInputGuard1"); printing a few entries self-checks the address
@@ -583,6 +613,7 @@ void pbx_input_wheel(float d) {
 
 void pbx_input_click(float x, float y) {
     if (!g.active) return;
+    if (g.trace) pbx_input_probe_gate();
     g.click.x = x * g.scale;
     g.click.y = y * g.scale;
     g.click.stage = 1;

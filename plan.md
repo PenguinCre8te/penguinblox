@@ -542,6 +542,47 @@ use `PT_DYNAMIC`, not sections.
     `gameInstanceId` is still not forwarded (`StartGameParams` exposes no
     instance field) — kept as a known limitation in the README.
 
+**P13 — leaving a game returns to a live app shell — done**
+ 1. Symptom: after leaving a game (menu → Leave → confirm) the Home page kept
+    rendering and kept honoring window resizes, but **no input worked** — taps
+    and typed text vanished. With `PBX_TRACE_INPUT=1` the loader showed every
+    event being forwarded (`tap request`, `mouse.button`, `type request`), the
+    engine's per-kind input gates (`ctx+2408/2424/2464`) staying populated, and
+    the gate's subscriber list intact — i.e. the event entered the engine and
+    was dropped downstream, not lost in the shim.
+ 2. Root cause: the app shell is a *fragment*. Starting a game covers it, the
+    framework destroys its surface and the client answers
+    `wh/e.G() → nativeAppBridgeV2PauseApp` (+`setTaskSchedulerBackgroundMode`).
+    The loader never paused the app, so on leave the un-hide path
+    (`wh/a.P0(false) → wh/e.F` = `StartAppWithParams`) had nothing to resume —
+    the app-side input context stayed dead and Home ignored pointer events.
+    `gameDidLeave` (the engine→Java callback that starts the whole dance) also
+    had no fake-JVM implementation, so nothing happened at all.
+ 3. Fix, three pieces:
+    - `fake_jvm.c`: implement `NativeGLJavaInterface.gameDidLeave()` — queue an
+      app restore (`pbx_bootstrap_game_did_leave`).
+    - `join.c`: call `nativeAppBridgeV2PauseApp` right before
+      `nativeAppBridgeV2StartGameWithParam`, mirroring the app fragment's
+      `surfaceDestroyed` (`wh/e.G`). Applied to both join routes (Play button
+      and `./pbx join`), since both funnel through `pbx_join_start`.
+    - `bootstrap.c`: after `gameDidLeave`, replay the client's own leave
+      sequence — `applicationForegrounded`, `gameBackgrounded`,
+      `nativeOnExperienceSessionPause`, `nativeAppBridgeV2LeaveGame`,
+      `nativeAppBridgeV2PauseGame` (from `ExperienceSession.D(true)` + the game
+      surface's `surfaceDestroyed`), then the app fragment un-hide
+      (`StartAppWithParams`) and `UpdateSurfaceAppWithPlatformParams`. The
+      `LeaveGame`/`PauseGame` pair runs on a detached worker: the client posts
+      it to its executor, and calling it inline waits on the main thread —
+      deadlock.
+ 4. ✅ *Accept:* after Leave the search field focuses and typed text produces
+    suggestions (`brook`, `hat`); in-game input, the menu, and resize all keep
+    working, and the fix reproduces across runs.
+ 5. False leads recorded for the next session: the engine "scale" object
+    (`0x59db550`) returning null after leave only skips coordinate rescaling
+    (`cbz x0` at `0x59dcbb8`), and the per-gate subscriber list post-leave is
+    *identical* to a fresh boot — the drop was never in the shim or the
+    subscriber dispatch.
+
 ## 7. Risks & mitigations
 
 | Risk | Mitigation |

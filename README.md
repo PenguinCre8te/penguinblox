@@ -530,6 +530,30 @@ requires the session cookie (*Logging in*) and the client-settings document
 (*Client settings*) above; with both present the join reports **no** disconnect
 reason.
 
+### Leaving a game: the app shell must come back live
+
+Starting a game covers the app shell — on the device the framework destroys the
+app fragment's surface and the client answers
+`wh/e.G() → nativeAppBridgeV2PauseApp`; after `gameDidLeave` the app fragment
+is un-hidden (`wh/a.P0(false) → wh/e.F` = `StartAppWithParams`) and its
+`surfaceChanged` re-runs `UpdateSurfaceAppWithPlatformParams`. The loader
+replays that pairing (`join.c`, `bootstrap.c`), because **without it Home
+renders but ignores every tap**: pointer events still reach the engine and its
+input gates stay populated, yet nothing responds — the app-side input context
+was never paused, so the later `StartApp` is a no-op.
+
+```
+[app] gameDidLeave -> queueing app restore
+[boot] app restart (StartAppWithParams) after leave
+[boot] app surface restored after gameDidLeave
+```
+
+The game-side half runs on a detached worker thread, mirroring the client's
+executor: `applicationForegrounded`, `gameBackgrounded`,
+`nativeOnExperienceSessionPause`, `nativeAppBridgeV2LeaveGame`,
+`nativeAppBridgeV2PauseGame`. `LeaveGame` must not be called on the loader's
+loop thread — it waits for the main thread, i.e. itself, and deadlocks.
+
 ## Web pages (WebView)
 
 The client does not draw its web pages (server list, purchases, some settings)

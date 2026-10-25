@@ -336,6 +336,28 @@ int pbx_join_start(void *handle) {
         return -1;
     }
 
+    /* The app shell is a fragment; starting a game covers it and the framework
+     * destroys its surface, which the client answers with
+     * wh/e.G() = nativeAppBridgeV2PauseApp() + setTaskSchedulerBackgroundMode.
+     * Replaying that matters after the game ends: the un-hide path
+     * (wh/a.P0(false) -> wh/e.F) re-issues StartAppWithParams, and StartApp
+     * only re-arms the app's input when the app was paused first. Leave both
+     * out and Home renders but ignores every tap. */
+    {
+        typedef void (*VoidFn)(JNIEnv *, jclass);
+        VoidFn pause_app = (VoidFn)dlsym(handle,
+            "Java_com_roblox_engine_jni_NativeGLInterface_"
+            "nativeAppBridgeV2PauseApp");
+        if (pause_app) {
+            pause_app(env, gl);
+            fprintf(stderr, "[join] nativeAppBridgeV2PauseApp ok\n");
+            if ((*env)->ExceptionCheck(env)) {
+                fprintf(stderr, "[join] exception from PauseApp\n");
+                (*env)->ExceptionClear(env);
+            }
+        }
+    }
+
     g_armed = 1;
     typedef jint (*StartGameFn)(JNIEnv *, jclass, jobject);
     jint r = ((StartGameFn)fn)(env, gl, params);

@@ -1042,6 +1042,20 @@ static void impl_onDataModelNotification(JNIEnv *e, jobject self, const jvalue *
     free(kind);
 }
 
+/* NativeGLJavaInterface.gameDidLeave()
+ *
+ * The engine calls this (via EngineExitJavaCallback2 on the real client) right
+ * after a game session ends - the signal the Java shell uses to tear the game
+ * down and bring the app UI back. Without a handler the app-shell context the
+ * input natives guard against is left null after a join, and every tap is
+ * silently dropped. The Java-side follow-up is the activity's surfaceChanged
+ * re-handoff; we replay just that engine-facing half. */
+static void impl_gameDidLeave(JNIEnv *e, jobject self, const jvalue *a) {
+    (void)e; (void)self; (void)a;
+    fprintf(stderr, "[app] gameDidLeave -> queueing app restore\n");
+    pbx_bootstrap_game_did_leave();
+}
+
 /* NativeGLJavaInterface.openNativeOverlay(url, params)
  *
  * The Java shell opens its in-app browser here. With no JVM we surface the URL:
@@ -1077,6 +1091,8 @@ static void register_common_impls(void) {
         {"com/roblox/engine/jni/NativeGLJavaInterface", "onDataModelNotificationCallback",
          "(Ljava/lang/String;Ljava/lang/String;)V", PBXRET_VOID,
          (void *)impl_onDataModelNotification},
+        {"com/roblox/engine/jni/NativeGLJavaInterface", "gameDidLeave",
+         "()V", PBXRET_VOID, (void *)impl_gameDidLeave},
     };
     for (size_t i = 0; i < sizeof impls / sizeof impls[0]; i++)
         pbx_jni_register(&impls[i]);
