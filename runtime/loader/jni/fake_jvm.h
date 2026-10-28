@@ -140,6 +140,7 @@ typedef struct PbxJoinRequest {
     long universe_id;
     long user_id;
     char game_instance_id[128];
+    char game_join_context[1024];
     char join_attempt_id[128];
     char join_attempt_origin[64];
     char launch_data[256];

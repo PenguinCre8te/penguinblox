@@ -76,6 +76,8 @@ int pbx_launch_on_payload(const char *json) {
     jr.user_id = pbx_json_get_long(json, "userId", 0);
     payload_str(jr.game_instance_id, sizeof jr.game_instance_id, json,
                 "gameInstanceId");
+    payload_str(jr.game_join_context, sizeof jr.game_join_context, json,
+                "gameJoinContext");
     payload_str(jr.join_attempt_id, sizeof jr.join_attempt_id, json,
                 "joinAttemptId");
     payload_str(jr.join_attempt_origin, sizeof jr.join_attempt_origin, json,

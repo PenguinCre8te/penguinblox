@@ -44,6 +44,21 @@ static pthread_t g_reader;
  * Join). Parsed on the reader thread, consumed on the loader's main thread. */
 static PbxJoinRequest g_pend_join;
 static int g_join_pending;
+/* Server-list and friend joins navigate the page to a games/start URL that
+ * carries the chosen instance; the roblox:// deep link the page hands over
+ * next often does not. Remember the navigation (reader thread only) and merge
+ * it into that deep link. */
+static PbxJoinRequest g_start_link;
+static int g_start_link_valid;
+static double g_start_link_at;
+/* A games/start navigation starts the join itself after a short grace period
+ * so the page's richer deep link (if any) can replace the request first.
+ * Zero means "no deadline". */
+static double g_join_not_before;
+/* The join request already handed to the engine, to drop the duplicate that
+ * the same page produces moments later. */
+static PbxJoinRequest g_last_join;
+static double g_last_join_at;
 static volatile int g_running;
 static void *g_engine;
 static char g_last_url[4096];
@@ -587,27 +602,63 @@ void url_param(const char *q, const char *name, char *out, size_t cap) {
 
 /* roblox://experiences/start?placeId=..&gameInstanceId=.. or the legacy
  * roblox://placeId=.. form. Only a place id makes it a game join. */
-static int parse_join_link(const char *url, PbxJoinRequest *r) {
-    if (strncmp(url, "roblox://", 9) && strncmp(url, "robloxmobile://", 15))
-        return 0;
-    memset(r, 0, sizeof *r);
-    const char *q = strchr(url, '?');
-    if (!q) return 0;
-    q++;
+static void parse_join_params(const char *q, PbxJoinRequest *r) {
     char tmp[64];
+    memset(r, 0, sizeof *r);
     url_param(q, "placeId", tmp, sizeof tmp);
     if (!tmp[0]) url_param(q, "placeid", tmp, sizeof tmp);
     r->place_id = strtol(tmp, NULL, 10);
     url_param(q, "gameId", tmp, sizeof tmp);
     r->universe_id = strtol(tmp, NULL, 10);
     url_param(q, "gameInstanceId", r->game_instance_id, sizeof r->game_instance_id);
+    url_param(q, "gameJoinContext", r->game_join_context, sizeof r->game_join_context);
     url_param(q, "joinAttemptId", r->join_attempt_id, sizeof r->join_attempt_id);
     url_param(q, "joinAttemptOrigin", r->join_attempt_origin, sizeof r->join_attempt_origin);
     url_param(q, "launchData", r->launch_data, sizeof r->launch_data);
     url_param(q, "accessCode", r->access_code, sizeof r->access_code);
     url_param(q, "linkCode", r->link_code, sizeof r->link_code);
     url_param(q, "reservedServerAccessCode", r->reserved_code, sizeof r->reserved_code);
+}
+
+/* https://www.roblox.com/games/start?placeId=..&gameInstanceId=..
+ * The server list and friend rows navigate here before handing over the
+ * roblox:// deep link. The redirect that follows may keep only the instance. */
+static int parse_start_url(const char *url, PbxJoinRequest *r) {
+    if (!strstr(url, "roblox.com/games/start") &&
+        !strstr(url, "roblox.com/experiences/start"))
+        return 0;
+    const char *q = strchr(url, '?');
+    if (!q) return 0;
+    parse_join_params(q + 1, r);
+    return r->place_id > 0 || r->game_instance_id[0];
+}
+
+static int parse_join_link(const char *url, PbxJoinRequest *r) {
+    if (strncmp(url, "roblox://", 9) && strncmp(url, "robloxmobile://", 15))
+        return 0;
+    const char *q = strchr(url, '?');
+    if (!q) return 0;
+    parse_join_params(q + 1, r);
     return r->place_id > 0;
+}
+
+static double mono_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+/* Caller holds g_lock. A page can report the same join several times (start
+ * URL, redirect, deep link); only the first one should reach the engine. */
+static int join_was_started(const PbxJoinRequest *jr, double now) {
+    return g_last_join_at > 0 && now - g_last_join_at < 5.0 &&
+           g_last_join.place_id == jr->place_id &&
+           !strcmp(g_last_join.game_instance_id, jr->game_instance_id);
+}
+
+static int join_is_queued(const PbxJoinRequest *jr) {
+    return g_join_pending && g_pend_join.place_id == jr->place_id &&
+           !strcmp(g_pend_join.game_instance_id, jr->game_instance_id);
 }
 
 /* Consumed by main.c on the main thread (engine calls are not safe from the
@@ -615,9 +666,12 @@ static int parse_join_link(const char *url, PbxJoinRequest *r) {
 int pbx_browser_take_join(PbxJoinRequest *out) {
     int r = 0;
     pthread_mutex_lock(&g_lock);
-    if (g_join_pending) {
+    if (g_join_pending && (g_join_not_before == 0 || mono_now() >= g_join_not_before)) {
         *out = g_pend_join;
         g_join_pending = 0;
+        g_join_not_before = 0;
+        g_last_join = g_pend_join;
+        g_last_join_at = mono_now();
         r = 1;
     }
     pthread_mutex_unlock(&g_lock);
@@ -629,6 +683,50 @@ static void handle_line(char *line) {
     if (strncmp(line, "NAV ", 4) == 0) {
         snprintf(g_last_url, sizeof g_last_url, "%s", line + 4);
         BL("nav %s\n", line + 4);
+        /* Server list / friend join: remember the instance-carrying start URL
+         * and queue the join, with a short grace period so the page's own
+         * roblox:// deep link (with joinAttemptId and friends) wins. */
+        PbxJoinRequest st;
+        if (parse_start_url(line + 4, &st)) {
+            if (!st.place_id && g_start_link_valid)
+                st.place_id = g_start_link.place_id;
+            /* The redirect often drops placeId and keeps the instance. */
+            if (g_start_link_valid && g_start_link.place_id == st.place_id) {
+                if (!st.game_instance_id[0])
+                    memcpy(st.game_instance_id, g_start_link.game_instance_id,
+                           sizeof st.game_instance_id);
+                if (!st.universe_id) st.universe_id = g_start_link.universe_id;
+                if (!st.join_attempt_id[0])
+                    memcpy(st.join_attempt_id, g_start_link.join_attempt_id,
+                           sizeof st.join_attempt_id);
+                if (!st.join_attempt_origin[0])
+                    memcpy(st.join_attempt_origin, g_start_link.join_attempt_origin,
+                           sizeof st.join_attempt_origin);
+                if (!st.game_join_context[0])
+                    memcpy(st.game_join_context, g_start_link.game_join_context,
+                           sizeof st.game_join_context);
+            }
+            if (st.place_id > 0) {
+                g_start_link = st;
+                g_start_link_valid = 1;
+                g_start_link_at = mono_now();
+                BL("server join url: place=%ld instance=%s\n", st.place_id,
+                   st.game_instance_id[0] ? st.game_instance_id : "(any)");
+                double now = mono_now();
+                pthread_mutex_lock(&g_lock);
+                int skip = join_was_started(&st, now) || join_is_queued(&st);
+                if (!skip) {
+                    g_pend_join = st;
+                    g_join_pending = 1;
+                    g_join_not_before = now + 1.5;
+                }
+                pthread_mutex_unlock(&g_lock);
+                if (skip)
+                    BL("server join url already handled: place=%ld instance=%s\n",
+                       st.place_id,
+                       st.game_instance_id[0] ? st.game_instance_id : "(any)");
+            }
+        }
         /* The login challenge page runs its proof of work, then replaces its
          * URL with the bare challenge path (no query). On Android that
          * navigation is the WebView client's "done" signal: it closes the
@@ -700,14 +798,45 @@ static void handle_line(char *line) {
     } else if (strncmp(line, "EXTERNAL ", 9) == 0) {
         PbxJoinRequest jr;
         if (parse_join_link(line + 9, &jr)) {
+            /* The page's roblox:// deep link often omits the instance it was
+             * opened for; complete it from the games/start navigation. */
+            if (!jr.game_instance_id[0] && g_start_link_valid &&
+                g_start_link.place_id == jr.place_id &&
+                mono_now() - g_start_link_at < 60.0) {
+                memcpy(jr.game_instance_id, g_start_link.game_instance_id,
+                       sizeof jr.game_instance_id);
+                if (!jr.universe_id) jr.universe_id = g_start_link.universe_id;
+                if (!jr.join_attempt_id[0])
+                    memcpy(jr.join_attempt_id, g_start_link.join_attempt_id,
+                           sizeof jr.join_attempt_id);
+                if (!jr.join_attempt_origin[0])
+                    memcpy(jr.join_attempt_origin, g_start_link.join_attempt_origin,
+                           sizeof jr.join_attempt_origin);
+                if (!jr.game_join_context[0])
+                    memcpy(jr.game_join_context, g_start_link.game_join_context,
+                           sizeof jr.game_join_context);
+            }
+            /* The same page produced the games/start navigation we already
+             * joined a moment ago: ignore the duplicate. */
+            int dup;
+            pthread_mutex_lock(&g_lock);
+            dup = join_was_started(&jr, mono_now());
+            if (!dup) {
+                g_pend_join = jr;
+                g_join_pending = 1;
+                g_join_not_before = 0;
+            }
+            pthread_mutex_unlock(&g_lock);
+            if (dup) {
+                BL("duplicate deep link ignored: place=%ld instance=%s\n",
+                   jr.place_id,
+                   jr.game_instance_id[0] ? jr.game_instance_id : "(any)");
+                return;
+            }
             /* Server-list Join: the page hands over a roblox:// deep link. Start
              * the game through the engine instead of opening a browser. */
             BL("deep link join: place=%ld instance=%s\n", jr.place_id,
                jr.game_instance_id[0] ? jr.game_instance_id : "(any)");
-            pthread_mutex_lock(&g_lock);
-            g_pend_join = jr;
-            g_join_pending = 1;
-            pthread_mutex_unlock(&g_lock);
         } else {
             /* A scheme the page cannot handle (mailto:, …): let the desktop
              * decide, through its xdg-open handler. */

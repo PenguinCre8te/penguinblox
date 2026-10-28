@@ -77,6 +77,15 @@ static long join_universe(void) {
     return env_long("PBX_JOIN_UNIVERSE", 0);
 }
 
+static jint join_request_type(void);
+
+/* The particular server to join.  The launch payload and the deep link call
+ * it gameInstanceId; the Java client hands it to StartGameParams.gameId. */
+static const char *join_instance(void) {
+    if (g_req_valid && g_req.game_instance_id[0]) return g_req.game_instance_id;
+    return env_or("PBX_JOIN_GAME_INSTANCE", NULL);
+}
+
 int pbx_join_field_obj(JNIEnv *e, PbxFieldId *f, jobject *out) {
     if (!g_armed || !join_cls(f)) return 0;
     const char *n = f->name;
@@ -109,7 +118,12 @@ int pbx_join_field_obj(JNIEnv *e, PbxFieldId *f, jobject *out) {
         return 1;
     }
     if (!strcmp(n, "gameId")) {
-        /* the universe id; the client sends it as a decimal string */
+        /* the universe id, unless the request names a specific server */
+        const char *instance = join_instance();
+        if (instance && *instance) {
+            *out = (jobject)pbx_obj_new_string(instance);
+            return *out ? 1 : 0;
+        }
         long universe = join_universe();
         long place = join_place();
         char buf[32];
@@ -118,8 +132,8 @@ int pbx_join_field_obj(JNIEnv *e, PbxFieldId *f, jobject *out) {
         return 1;
     }
     /* callId / referralPage / joinAttemptId / joinAttemptOrigin / isoContext /
-     * gameJoinContext / eventId / gameIdToExclude / vrContext: the real client
-     * passes NULL when it has nothing, and so do we. */
+     * eventId / gameIdToExclude / vrContext: the real client passes NULL when
+     * it has nothing, and so do we. */
     return 0;
 }
 
@@ -143,7 +157,7 @@ int pbx_join_field_long(PbxFieldId *f, jlong *out) {
 int pbx_join_field_int(PbxFieldId *f, jint *out) {
     if (!g_armed || !join_cls(f) || !f->name) return 0;
     if (!strcmp(f->name, "joinRequestType")) {
-        *out = (jint)env_long("PBX_JOIN_TYPE", 0);
+        *out = join_request_type();
         return 1;
     }
     return 0;
@@ -160,7 +174,8 @@ int pbx_join_field_bool(PbxFieldId *f, jboolean *out) {
 
 static jobject env_str(const char *name, const char *dflt) {
     const char *v = getenv(name);
-    return (jobject)pbx_obj_new_string((v && *v) ? v : dflt);
+    if (!v || !*v) v = dflt;
+    return v ? (jobject)pbx_obj_new_string(v) : NULL;
 }
 
 /* A dynamic request (the Play button's launch message or a server-list deep
@@ -170,7 +185,9 @@ static jobject env_str(const char *name, const char *dflt) {
 static jobject req_or_env(const char *reqval, const char *envname) {
     if (g_req_valid && reqval && *reqval)
         return (jobject)pbx_obj_new_string(reqval);
-    return envname ? env_str(envname, "") : NULL;
+    /* The real client passes NULL, not "", for the codes it does not have;
+     * an empty string takes the reserved-server path in the engine. */
+    return envname ? env_str(envname, NULL) : NULL;
 }
 
 /* ---- StartGameParams getters ----
@@ -211,9 +228,26 @@ static jlong jg_zero(JNIEnv *e, jobject s, const jvalue *a) {
     return 0;
 }
 
+static jint join_request_type(void) {
+    long t = env_long("PBX_JOIN_TYPE", -1);
+    if (t >= 0) return (jint)t;
+    /* The app's request type (wh/i0;->a): 1 when the request names a user
+     * (play from the people list), 3 when it names a specific server
+     * (gameInstanceId -> gameId), 2 for a plain placeId join.  0 ("unknown")
+     * makes the engine matchmake and ignore gameId; a mismatched type makes
+     * the join fail with the app's "Unknown Status" dialog. */
+    long user = (g_req_valid && g_req.user_id > 0) ? g_req.user_id
+                                                   : env_long("PBX_JOIN_USER", 0);
+    if (user > 0) return 1;
+    const char *instance = join_instance();
+    return (instance && *instance) ? 3 : 2;
+}
+
 static jint jg_joinRequestType(JNIEnv *e, jobject s, const jvalue *a) {
     (void)e; (void)s; (void)a;
-    return (jint)env_long("PBX_JOIN_TYPE", 0);
+    jint t = join_request_type();
+    fprintf(stderr, "[join] getter joinRequestType -> %d\n", (int)t);
+    return t;
 }
 
 static jboolean jg_false(JNIEnv *e, jobject s, const jvalue *a) {
@@ -221,24 +255,38 @@ static jboolean jg_false(JNIEnv *e, jobject s, const jvalue *a) {
     return 0;
 }
 
-/* gameId carries the universe id as a decimal string */
+/* gameId is the *game/server id* slot: the real client fills it with the
+ * launch payload's gameInstanceId (Lsg/p;->b passes gameInstanceId as the
+ * gameId argument) and only falls back to the universe/place id when the
+ * request names no particular server.  Getting this wrong is what made a
+ * friend/server-list join land in a random server. */
 static jobject jg_gameId(JNIEnv *e, jobject s, const jvalue *a) {
     (void)e; (void)s; (void)a;
+    const char *instance = join_instance();
+    if (instance && *instance) {
+        fprintf(stderr, "[join] getter gameId -> %s\n", instance);
+        return (jobject)pbx_obj_new_string(instance);
+    }
     long universe = join_universe();
     long place = join_place();
     char buf[32];
     snprintf(buf, sizeof buf, "%ld", universe > 0 ? universe : place);
+    fprintf(stderr, "[join] getter gameId -> %s (no instance)\n", buf);
     return (jobject)pbx_obj_new_string(buf);
 }
 
 static jobject jg_accessCode(JNIEnv *e, jobject s, const jvalue *a) {
     (void)e; (void)s; (void)a;
-    return req_or_env(g_req.access_code, "PBX_JOIN_ACCESS_CODE");
+    jobject o = req_or_env(g_req.access_code, "PBX_JOIN_ACCESS_CODE");
+    fprintf(stderr, "[join] getter accessCode -> %s\n", o ? "set" : "(null)");
+    return o;
 }
 
 static jobject jg_linkCode(JNIEnv *e, jobject s, const jvalue *a) {
     (void)e; (void)s; (void)a;
-    return req_or_env(g_req.link_code, "PBX_JOIN_LINK_CODE");
+    jobject o = req_or_env(g_req.link_code, "PBX_JOIN_LINK_CODE");
+    fprintf(stderr, "[join] getter linkCode -> %s\n", o ? "set" : "(null)");
+    return o;
 }
 
 static jobject jg_launchData(JNIEnv *e, jobject s, const jvalue *a) {
@@ -253,17 +301,35 @@ static jobject jg_username(JNIEnv *e, jobject s, const jvalue *a) {
     return (jobject)pbx_obj_new_string((v && *v) ? v : "PenguinBlox");
 }
 
-/* callId / eventId / gameJoinContext / isoContext / referralPage: the client
- * passes NULL when it has no value, and the engine fills in what it needs. */
+/* callId / eventId / isoContext / referralPage: the client passes NULL when
+ * it has no value, and the engine fills in what it needs. */
 static jobject jg_null(JNIEnv *e, jobject s, const jvalue *a) {
     (void)e; (void)s; (void)a;
     return NULL;
 }
 
+/* gameJoinContext: the new-style join payload.  Forward the launch request's
+ * own value verbatim; when it has none the client passes NULL and the engine
+ * falls back to gameId (the instance id), exactly as the real app does. */
+static jobject jg_gameJoinContext(JNIEnv *e, jobject s, const jvalue *a) {
+    (void)e; (void)s; (void)a;
+    if (g_req_valid && g_req.game_join_context[0]) {
+        fprintf(stderr, "[join] getter gameJoinContext -> %zu byte(s)\n",
+                strlen(g_req.game_join_context));
+        return (jobject)pbx_obj_new_string(g_req.game_join_context);
+    }
+    const char *v = getenv("PBX_JOIN_GAME_JOIN_CONTEXT");
+    fprintf(stderr, "[join] getter gameJoinContext -> %s\n",
+            (v && *v) ? "env" : "(null)");
+    return (v && *v) ? (jobject)pbx_obj_new_string(v) : NULL;
+}
+
 /* Carried by the launch message (launch.c) or the deep link when it has one. */
 static jobject jg_joinAttemptId(JNIEnv *e, jobject s, const jvalue *a) {
     (void)e; (void)s; (void)a;
-    return req_or_env(g_req.join_attempt_id, NULL);
+    jobject o = req_or_env(g_req.join_attempt_id, NULL);
+    fprintf(stderr, "[join] getter joinAttemptId -> %s\n", o ? "set" : "(null)");
+    return o;
 }
 
 static jobject jg_joinAttemptOrigin(JNIEnv *e, jobject s, const jvalue *a) {
@@ -295,7 +361,7 @@ static const PbxJniImpl k_join_impls[] = {
     J("username", "()Ljava/lang/String;", PBXRET_OBJ, jg_username),
     J("callId", "()Ljava/lang/String;", PBXRET_OBJ, jg_null),
     J("eventId", "()Ljava/lang/String;", PBXRET_OBJ, jg_null),
-    J("gameJoinContext", "()Ljava/lang/String;", PBXRET_OBJ, jg_null),
+    J("gameJoinContext", "()Ljava/lang/String;", PBXRET_OBJ, jg_gameJoinContext),
     J("isoContext", "()Ljava/lang/String;", PBXRET_OBJ, jg_null),
     J("joinAttemptId", "()Ljava/lang/String;", PBXRET_OBJ, jg_joinAttemptId),
     J("joinAttemptOrigin", "()Ljava/lang/String;", PBXRET_OBJ, jg_joinAttemptOrigin),
@@ -362,9 +428,12 @@ int pbx_join_start(void *handle) {
     typedef jint (*StartGameFn)(JNIEnv *, jclass, jobject);
     jint r = ((StartGameFn)fn)(env, gl, params);
     g_armed = 0;
+    const char *instance = join_instance();
     fprintf(stderr, "[join] nativeAppBridgeV2StartGameWithParam(placeId=%ld, userId=%ld, "
-                    "universe=%ld) -> %d\n",
-            place, env_long("PBX_JOIN_USER", 0), join_universe(), (int)r);
+                    "universe=%ld, instance=%s, type=%d) -> %d\n",
+            place, env_long("PBX_JOIN_USER", 0), join_universe(),
+            instance && *instance ? instance : "(any)",
+            (int)join_request_type(), (int)r);
     if ((*env)->ExceptionCheck(env)) {
         fprintf(stderr, "[join] exception from StartGameWithParam\n");
         (*env)->ExceptionDescribe(env);
@@ -375,16 +444,17 @@ int pbx_join_start(void *handle) {
 }
 
 /* Browser-driven join: a `roblox://experiences/start?placeId=...` deep link
- * from the server list. The engine joins the place (matchmaking picks a
- * server); the deep link's gameInstanceId is kept for diagnostics. */
+ * from the server list.  The deep link's gameInstanceId names the server to
+ * join and is forwarded to StartGameParams.gameId (see jg_gameId). */
 int pbx_join_start_request(void *handle, const PbxJoinRequest *req) {
     if (!req || req->place_id <= 0) return 0;
     g_req = *req;
     g_req_valid = 1;
     g_done = 0;
-    fprintf(stderr, "[join] deep link: place=%ld instance=%s origin=%s\n",
+    fprintf(stderr, "[join] deep link: place=%ld instance=%s origin=%s context=%s\n",
             req->place_id, req->game_instance_id[0] ? req->game_instance_id : "(any)",
-            req->join_attempt_origin[0] ? req->join_attempt_origin : "(none)");
+            req->join_attempt_origin[0] ? req->join_attempt_origin : "(none)",
+            req->game_join_context[0] ? req->game_join_context : "(none)");
     int r = pbx_join_start(handle);
     g_req_valid = 0;
     return r;
