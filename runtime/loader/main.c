@@ -148,6 +148,34 @@ static void poll_js_request(void) {
     if (n) pbx_browser_eval(text);
 }
 
+/* `./pbx open URL` / `xdg-open roblox://...`: the CLI drops the join URL in a
+ * request file; the next loop iteration starts the game through the same path
+ * the embedded page's deep link uses. When no loader is running the CLI
+ * instead cold-starts one with PBX_JOIN_* (see pbx). */
+static void poll_join_request(void) {
+    static char req[4200];
+    static int inited;
+    if (!inited) {
+        inited = 1;
+        const char *base = getenv("PBX_DUMP_FRAME");
+        if (base && *base) snprintf(req, sizeof req, "%s.join", base);
+    }
+    if (!req[0]) return;
+    FILE *f = fopen(req, "r");
+    if (!f) return;
+    static char url[4096];
+    size_t n = fread(url, 1, sizeof url - 1, f);
+    fclose(f);
+    unlink(req);
+    url[n] = 0;
+    while (n && (url[n - 1] == '\n' || url[n - 1] == '\r')) url[--n] = 0;
+    if (n) {
+        fprintf(stderr, "[join] open url: %s\n", url);
+        if (!pbx_browser_open_url(url))
+            fprintf(stderr, "[join] not a join link: %s\n", url);
+    }
+}
+
 static void on_fatal(int sig) {
     void *frames[64];
     int n = backtrace(frames, 64);
@@ -236,14 +264,28 @@ int main(int argc, char **argv) {
     char contentdir[4200], cachedir[4200], prefspath[4200];
     snprintf(assets, sizeof assets, "%s/workspace/apk/assets", root);
     snprintf(contentdir, sizeof contentdir, "%s/workspace/apk/assets/content", root);
-    snprintf(datadir, sizeof datadir, "%s/workspace/data", root);
-    snprintf(files, sizeof files, "%s/workspace/data/files", root);
-    snprintf(external, sizeof external, "%s/workspace/data/external", root);
-    /* RbxStorage (the engine's asset/cache database) refuses to start unless it
-     * is handed a real cache directory; without it the whole subsystem goes
-     * Critical and the HTTP client never gets to open a socket. */
-    snprintf(cachedir, sizeof cachedir, "%s/workspace/data/cache", root);
-    snprintf(prefspath, sizeof prefspath, "%s/workspace/data/files/preferences.json", root);
+    /* Writable data root: an installed layout (see install.sh) keeps the app
+     * itself read-only under /opt and points every mutable byte here
+     * ($XDG_DATA_HOME/penguinblox) through PBX_DATA_DIR; the dev tree falls
+     * back to <root>/workspace/data. */
+    const char *dataroot = getenv("PBX_DATA_DIR");
+    if (!dataroot || !*dataroot) dataroot = NULL;
+    if (dataroot) {
+        snprintf(datadir, sizeof datadir, "%s", dataroot);
+        snprintf(files, sizeof files, "%s/files", dataroot);
+        snprintf(external, sizeof external, "%s/external", dataroot);
+        snprintf(cachedir, sizeof cachedir, "%s/cache", dataroot);
+        snprintf(prefspath, sizeof prefspath, "%s/files/preferences.json", dataroot);
+    } else {
+        snprintf(datadir, sizeof datadir, "%s/workspace/data", root);
+        snprintf(files, sizeof files, "%s/workspace/data/files", root);
+        snprintf(external, sizeof external, "%s/workspace/data/external", root);
+        /* RbxStorage (the engine's asset/cache database) refuses to start unless it
+         * is handed a real cache directory; without it the whole subsystem goes
+         * Critical and the HTTP client never gets to open a socket. */
+        snprintf(cachedir, sizeof cachedir, "%s/workspace/data/cache", root);
+        snprintf(prefspath, sizeof prefspath, "%s/workspace/data/files/preferences.json", root);
+    }
     snprintf(libpath, sizeof libpath, "%s/workspace/patched/lib/arm64-v8a/libroblox.so", root);
 
     mkdir_p(files);
@@ -391,6 +433,7 @@ int main(int argc, char **argv) {
             poll_wheel_request();
             poll_js_request();
             poll_scan_request();
+            poll_join_request();
             int shot = shot_pending ? shot_pending() : 0;
             if (shot) {
                 pbx_input_nudge();

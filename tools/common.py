@@ -12,10 +12,57 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = REPO_ROOT / "config" / "config.toml"
+# install.sh drops this marker next to the pbx script; from then on the tree is
+# a read-only install and every mutable byte goes to the XDG directories.
+INSTALL_MARKER = REPO_ROOT / ".pbx-install"
+
+
+def is_installed() -> bool:
+    return INSTALL_MARKER.is_file()
+
+
+def _xdg(name: str, fallback: str) -> Path:
+    return Path(os.environ.get(name) or (Path.home() / fallback))
+
+
+def data_root() -> Path:
+    """Writable data root: auth, engine files, cache of app data, screenshots.
+
+    Priority: $PBX_DATA_DIR -> installed: $XDG_DATA_HOME/penguinblox ->
+    dev tree workspace/data.  The loader gets the same value through the
+    PBX_DATA_DIR environment variable (runtime/loader/main.c).
+    """
+    env = os.environ.get("PBX_DATA_DIR")
+    if env:
+        return Path(env)
+    if is_installed():
+        return _xdg("XDG_DATA_HOME", ".local/share") / "penguinblox"
+    return REPO_ROOT / "workspace/data"
+
+
+def cache_root() -> Path:
+    """Downloaded runtime inputs (client-settings document, ...)."""
+    env = os.environ.get("PBX_CACHE_DIR")
+    if env:
+        return Path(env)
+    if is_installed():
+        return _xdg("XDG_CACHE_HOME", ".cache") / "penguinblox"
+    return REPO_ROOT / "workspace/cache"
+
+
+def config_path() -> Path:
+    """Active config file: $PBX_CONFIG -> user override -> packaged default."""
+    env = os.environ.get("PBX_CONFIG")
+    if env:
+        return Path(env)
+    user = _xdg("XDG_CONFIG_HOME", ".config") / "penguinblox/config.toml"
+    if user.is_file():
+        return user
+    return CONFIG_PATH
 
 
 def load_config() -> dict:
-    with open(CONFIG_PATH, "rb") as fh:
+    with open(config_path(), "rb") as fh:
         cfg = tomllib.load(fh)
     return cfg
 

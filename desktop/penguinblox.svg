@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect width="128" height="128" rx="28" fill="#1c2b36"/>
+  <!-- body -->
+  <ellipse cx="64" cy="70" rx="34" ry="42" fill="#101820"/>
+  <!-- belly -->
+  <ellipse cx="64" cy="78" rx="23" ry="31" fill="#f4f6f7"/>
+  <!-- eyes -->
+  <circle cx="52" cy="46" r="7" fill="#ffffff"/>
+  <circle cx="76" cy="46" r="7" fill="#ffffff"/>
+  <circle cx="53" cy="47" r="3.2" fill="#101820"/>
+  <circle cx="75" cy="47" r="3.2" fill="#101820"/>
+  <!-- beak -->
+  <path d="M58 58 L70 58 L64 68 Z" fill="#f2913d"/>
+  <!-- feet -->
+  <ellipse cx="50" cy="112" rx="11" ry="5" fill="#f2913d"/>
+  <ellipse cx="78" cy="112" rx="11" ry="5" fill="#f2913d"/>
+</svg>

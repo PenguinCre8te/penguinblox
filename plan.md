@@ -542,8 +542,13 @@ use `PT_DYNAMIC`, not sections.
     `[launch] request: {"placeId":4924922222,…}` →
     `[join] nativeAppBridgeV2StartGameWithParam(…) -> 1` →
     `onGameLoaded … placeId:4924922222`, and the world renders.
-    `gameInstanceId` is still not forwarded (`StartGameParams` exposes no
-    instance field) — kept as a known limitation in implementation.md.
+    `StartGameParams` does not expose an *instance field*, but the engine's
+    join request takes the server instance through `gameId`; that is what the
+    follow-up "joining wrong server" fix established: `jg_gameId` returns the
+    link's `gameInstanceId` and `joinRequestType` becomes 3, so a server-list
+    link joins that exact server (verified against a public server instance;
+    a plain placeId join is type 2 and can still land on a bad matchmake
+    assignment).
 
 **P13 — leaving a game returns to a live app shell — done**
  1. Symptom: after leaving a game (menu → Leave → confirm) the Home page kept
@@ -619,6 +624,129 @@ use `PT_DYNAMIC`, not sections.
     logs `[audio] AudioDevice.init … -> pulseaudio …` and no `NoSound`
     fallback. If PulseAudio is unreachable the loader logs
     `pa_simple_new failed` once and the engine keeps rendering silently.
+
+**P15 — the text overlay in every TextBox: search bar, in-game chat — done**
+ 1. Symptom: typed text was visible only in the login page's field. The Home
+    search bar, the in-game chat input and every other TextBox stayed blank
+    while the loader's IME buffer did receive the characters (the engine's own
+    value changed, the screen did not).
+ 2. Root cause: the engine draws no glyphs for a *focused* TextBox — on Android
+    the platform IME (`RbxKeyboard`, an `EditText` laid over the field) owns
+    that text, and this runtime substitutes the loader overlay
+    (`runtime/loader/overlay.c`). The overlay's geometry comes from the
+    `NativeTextBoxInfo` the engine passes to
+    `NativeGLJavaInterface.showKeyboard`. Focusing a non-login field makes the
+    engine call `showKeyboard` **twice**: first with the laid-out rect (e.g.
+    `326,34 358x36`), then again for a re-focus with a fresh id whose
+    `NativeTextBoxInfo` is still all zeroes. The zero rect set
+    `t.ov.active = 0` and the overlay was switched off for the rest of the
+    focus. The login page only performs the first call, which is why it always
+    worked.
+ 3. Fix (`runtime/loader/jni/textinput.c`): remember the last non-empty rect
+    with the field's style (`fontSize` + `textColor`) for 3 s
+    (`RECT_REUSE_WINDOW`) and use it when the follow-up call arrives empty; a
+    genuinely new field (different style) still switches the overlay off/on
+    normally.
+ 4. ✅ *Accept:* with `PBX_TRACE_TEXT=1`, clicking the Home search bar logs
+    `[text] empty rect, reusing 326,34 358x36` and keeps `overlay=1`; typing
+    renders `hello world` in the field with a caret and refreshes the
+    suggestions. The in-game chat box (`field rect 78,264 232x18`) renders
+    `hello chat` with the caret and shows its send button. Verified by the
+    loader tests and confirmed by the user on the installed client.
+
+**P16 — installable application: XDG layout, desktop launcher, roblox:// handler — done**
+ 1. `install.sh` builds the runtime with `./pbx all` and installs it to
+    `$PBX_PREFIX` (default `/opt/penguinblox`); `.pbx-install` next to `pbx`
+    marks the tree read-only and switches the CLI to the XDG directories.
+    Every mutable byte then lives in `~/.local/share/penguinblox` (session,
+    engine files, app data, screenshots), `~/.cache/penguinblox` (downloaded
+    settings) and `~/.config/penguinblox/config.toml`. `tools/common.py`
+    resolves the same roots (`data_root()`, `cache_root()`, `config_path()`)
+    and exports `PBX_DATA_DIR` to the loader; `PBX_DATA_DIR`, `PBX_CACHE_DIR`
+    and `PBX_CONFIG` override each one for tests.
+ 2. `./pbx open <url>` is the scheme entry point: it maps
+    `roblox://experiences/start?placeId=…&gameId=…&gameInstanceId=…`, the
+    legacy `roblox://placeId=…`, `robloxmobile://…` and
+    `https://www.roblox.com/games/start?…` links to the `PBX_JOIN_*`
+    variables. With a client running, the URL is queued in the same `.join`
+    request file `./pbx tap` uses and drained on the loader's main thread;
+    otherwise a new client boots straight into the join.
+ 3. Desktop integration (all user-level, no root): `penguinblox.desktop`
+    (category Game, `penguinblox.svg` icon, `Keywords`, `StartupWMClass`) and
+    `penguinblox-roblox-scheme.desktop` are installed under
+    `$XDG_DATA_HOME/applications`, with `Exec`/`TryExec` rewritten by the
+    installer to the absolute `$PREFIX/pbx` (a desktop session does not
+    reliably inherit `~/.local/bin`). The window advertises the matching
+    identity: Wayland `xdg_toplevel.set_app_id("penguinblox")`, X11
+    `WM_CLASS = penguinblox/PenguinBlox`, and the desktop entry sets
+    `StartupWMClass=PenguinBlox`, so the taskbar groups them. `xdg-mime`
+    registers the handler for both `x-scheme-handler/roblox` and
+    `x-scheme-handler/robloxmobile`; `desktop-file-validate` passes.
+ 4. Fresh installs: the app shell decides "signed in" from its own AppStorage
+    mirror, not from the cookie jar, so `login` writes the account fields into
+    `appStorage.json`. Before the engine has ever run that file does not exist,
+    so `config/appStorage.fresh.json` (the 7 default keys a real client creates
+    on first run) is tracked and used as the seed.
+ 5. Installer details: `workspace/compat` entries are symlinks — relative links
+    (the loader's own shims) are dereferenced with `cp -L`, absolute system-lib
+    links stay links (`cp -P`); only `workspace/patched/lib` ships (the root
+    `libroblox.so` is a 127 MB patch-cache input); `pbx-browser` is copied when
+    present; the global command falls back to `~/.local/bin/penguinblox` when
+    `/usr/local/bin` needs a password.
+ 6. ✅ *Accept:* `gtk-launch penguinblox` boots the installed client to the
+    Home page in a window the shell groups under the PenguinBlox icon;
+    `xdg-open 'roblox://experiences/start?placeId=…'` reaches the running
+    client (`[join] deep link …`, `joinRequestType 3`) and cold-starts when
+    none is running; every write lands under the XDG dirs; the installed tree
+    is 220 MB and boots with `pbx-browser` and the shims as real files.
+
+**P17 — a plain place join picks a server, like the Servers tab — done**
+ 1. Symptom: `./pbx join <placeId>` (and a Play button click on some pages)
+    ended on the app's "Unknown Status" dialog. The loader printed
+    `StartGameWithParam(..., instance=(any), type=2) -> 2`, the engine entered
+    `stage:UGCGame` and logged `UgcExperienceController: submitStartGameTask`,
+    then nothing: no join HTTP request was ever issued. Matchmaking never
+    completed. The same place joined fine when the join named a server (a
+    Servers-tab click / `gameInstanceId` deep link, `joinRequestType 3`).
+ 2. The type-2 path is the engine's own matchmake (`gamejoin.roblox.com/
+    v1/join-game`) and it stalls before sending anything in this build;
+    `type=0` (also matchmake) behaves the same, and the request type is not
+    the problem (type 3 with the same params joins immediately). Server names
+    are resolved by the app's public server list in both cases, so the CLI can
+    make the same choice the user makes in the UI.
+ 3. Fix (`pbx`): when a join has neither `instance=` nor an explicit `type=`,
+    `step_join` asks `games.roblox.com/v1/games/<place>/servers/Public` for
+    the server list (filling in `universe=` from
+    `apis.roblox.com/universes/v1/places/<place>/universe` when it was not
+    given), sorts out full servers and by ping, and sets
+    `PBX_JOIN_GAME_INSTANCE`; the engine then gets `gameId=<instance>` and
+    `joinRequestType 3`. `./pbx open` does the same for links that carry no
+    `gameInstanceId` and rewrites the URL before handing it to a running
+    client. `type=2` still forces the old matchmake path for experiments, and
+    an unavailable server list falls back to it with a warning.
+ 4. The Play button had the same problem for the same reason: its launch
+    payload is `{"placeId":1818,"joinAttemptOrigin":"ExperienceDetailsPage",
+    …}` — no server. `launch.c` forwarded it verbatim, so the engine got
+    `joinRequestType 2` and "Unknown Status". Fix: `./pbx server <placeId>`
+    prints just the GUID a server-list tap would use (stdout only;
+    diagnostics on stderr), and `pbx_join_start_request()` in `join.c` runs it
+    through `popen("python3 \"$PBX_ROOT/pbx\" server <place> 2>/dev/null")`
+    when the request names no server and `PBX_JOIN_TYPE` is unset, copies the
+    GUID into its local `PbxJoinRequest`, and validates the GUID shape before
+    trusting it. Any failure leaves the request untouched (matchmaking), so
+    the lookup can only improve a join.
+ 5. ✅ *Accept:* `./pbx join 1818` logs `join: server d8177083-… (3/15, ping
+    145)`, then `[join] …(placeId=1818, universe=13058, instance=d8177083-…,
+    type=3)`, the engine logs `! Joining game 'd8177083-…' place 1818 at
+    10.33.2.223` → `Connection accepted`, and the world renders with the chat
+    panel and the player list. `./pbx open
+    'roblox://experiences/start?placeId=1818'` joins the same way (the URL is
+    rewritten with `gameInstanceId` for a running client). A hand-written
+    place-only deep link (`frame.join`) logs `[join] resolved server … for
+    place 1818` → `type=3` → `Connection accepted`. A Play click on the
+    experience page (launch payload above, `[launch] request: …`) resolves a
+    server the same way, joins `type=3`, and renders the world — confirmed by
+    the user.
 
 ## 7. Risks & mitigations
 

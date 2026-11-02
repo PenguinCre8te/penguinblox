@@ -678,6 +678,84 @@ int pbx_browser_take_join(PbxJoinRequest *out) {
     return r;
 }
 
+/* A roblox:// (or games/start) join link arriving from anywhere: the embedded
+ * page (EXTERNAL line) or the desktop itself (`./pbx open` /
+ * `xdg-open roblox://...` -> pbx_browser_open_url). Completes the instance
+ * from the remembered games/start navigation, drops duplicates and queues the
+ * join for the main thread. Returns 1 when the URL was a join link. */
+static int queue_deep_link(const char *url) {
+    PbxJoinRequest jr;
+    if (!parse_join_link(url, &jr)) return 0;
+    /* The page's roblox:// deep link often omits the instance it was
+     * opened for; complete it from the games/start navigation. */
+    if (!jr.game_instance_id[0] && g_start_link_valid &&
+        g_start_link.place_id == jr.place_id &&
+        mono_now() - g_start_link_at < 60.0) {
+        memcpy(jr.game_instance_id, g_start_link.game_instance_id,
+               sizeof jr.game_instance_id);
+        if (!jr.universe_id) jr.universe_id = g_start_link.universe_id;
+        if (!jr.join_attempt_id[0])
+            memcpy(jr.join_attempt_id, g_start_link.join_attempt_id,
+                   sizeof jr.join_attempt_id);
+        if (!jr.join_attempt_origin[0])
+            memcpy(jr.join_attempt_origin, g_start_link.join_attempt_origin,
+                   sizeof jr.join_attempt_origin);
+        if (!jr.game_join_context[0])
+            memcpy(jr.game_join_context, g_start_link.game_join_context,
+                   sizeof jr.game_join_context);
+    }
+    /* The same page produced the games/start navigation we already
+     * joined a moment ago: ignore the duplicate. */
+    int dup;
+    pthread_mutex_lock(&g_lock);
+    dup = join_was_started(&jr, mono_now()) || join_is_queued(&jr);
+    if (!dup) {
+        g_pend_join = jr;
+        g_join_pending = 1;
+        g_join_not_before = 0;
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (dup) {
+        BL("duplicate deep link ignored: place=%ld instance=%s\n",
+           jr.place_id,
+           jr.game_instance_id[0] ? jr.game_instance_id : "(any)");
+        return 1;
+    }
+    /* Server-list Join: the page hands over a roblox:// deep link. Start
+     * the game through the engine instead of opening a browser. */
+    BL("deep link join: place=%ld instance=%s\n", jr.place_id,
+       jr.game_instance_id[0] ? jr.game_instance_id : "(any)");
+    return 1;
+}
+
+/* Desktop-initiated join: `xdg-open 'roblox://experiences/start?placeId=..'`
+ * (the roblox scheme handler, install.sh) lands here through the loader's
+ * .join request file. Returns 1 when the URL was a join link. */
+int pbx_browser_open_url(const char *url) {
+    PbxJoinRequest st;
+    if (parse_start_url(url, &st) && st.place_id > 0) {
+        /* A games/start URL: remember it like a NAV so the roblox:// link
+         * that usually follows can pick the instance up, and join right away
+         * with whatever it carries itself. */
+        g_start_link = st;
+        g_start_link_valid = 1;
+        g_start_link_at = mono_now();
+        pthread_mutex_lock(&g_lock);
+        int dup = join_was_started(&st, mono_now()) || join_is_queued(&st);
+        if (!dup) {
+            g_pend_join = st;
+            g_join_pending = 1;
+            g_join_not_before = 0;
+        }
+        pthread_mutex_unlock(&g_lock);
+        BL("open url join: place=%ld instance=%s%s\n", st.place_id,
+           st.game_instance_id[0] ? st.game_instance_id : "(any)",
+           dup ? " (duplicate ignored)" : "");
+        return 1;
+    }
+    return queue_deep_link(url);
+}
+
 static void handle_line(char *line) {
     while (*line == ' ' || *line == '\t') line++;
     if (strncmp(line, "NAV ", 4) == 0) {
@@ -796,48 +874,7 @@ static void handle_line(char *line) {
             }
         }
     } else if (strncmp(line, "EXTERNAL ", 9) == 0) {
-        PbxJoinRequest jr;
-        if (parse_join_link(line + 9, &jr)) {
-            /* The page's roblox:// deep link often omits the instance it was
-             * opened for; complete it from the games/start navigation. */
-            if (!jr.game_instance_id[0] && g_start_link_valid &&
-                g_start_link.place_id == jr.place_id &&
-                mono_now() - g_start_link_at < 60.0) {
-                memcpy(jr.game_instance_id, g_start_link.game_instance_id,
-                       sizeof jr.game_instance_id);
-                if (!jr.universe_id) jr.universe_id = g_start_link.universe_id;
-                if (!jr.join_attempt_id[0])
-                    memcpy(jr.join_attempt_id, g_start_link.join_attempt_id,
-                           sizeof jr.join_attempt_id);
-                if (!jr.join_attempt_origin[0])
-                    memcpy(jr.join_attempt_origin, g_start_link.join_attempt_origin,
-                           sizeof jr.join_attempt_origin);
-                if (!jr.game_join_context[0])
-                    memcpy(jr.game_join_context, g_start_link.game_join_context,
-                           sizeof jr.game_join_context);
-            }
-            /* The same page produced the games/start navigation we already
-             * joined a moment ago: ignore the duplicate. */
-            int dup;
-            pthread_mutex_lock(&g_lock);
-            dup = join_was_started(&jr, mono_now());
-            if (!dup) {
-                g_pend_join = jr;
-                g_join_pending = 1;
-                g_join_not_before = 0;
-            }
-            pthread_mutex_unlock(&g_lock);
-            if (dup) {
-                BL("duplicate deep link ignored: place=%ld instance=%s\n",
-                   jr.place_id,
-                   jr.game_instance_id[0] ? jr.game_instance_id : "(any)");
-                return;
-            }
-            /* Server-list Join: the page hands over a roblox:// deep link. Start
-             * the game through the engine instead of opening a browser. */
-            BL("deep link join: place=%ld instance=%s\n", jr.place_id,
-               jr.game_instance_id[0] ? jr.game_instance_id : "(any)");
-        } else {
+        if (!queue_deep_link(line + 9)) {
             /* A scheme the page cannot handle (mailto:, …): let the desktop
              * decide, through its xdg-open handler. */
             BL("external url -> xdg-open: %s\n", line + 9);

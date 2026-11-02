@@ -241,6 +241,19 @@ static void tb_push(void) {
  * of re-entering the engine from inside that call. */
 /* ---- engine -> Java: showKeyboard / hideKeyboard ------------------------ */
 
+/* Last field geometry we were given. Focusing one field makes the engine call
+ * showKeyboard twice: once with the laid-out rect, then again with a freshly
+ * built NativeTextBoxInfo for the re-focus whose rect is still all zeroes
+ * (seen on the Home search bar, the chat box, ...). The login page only makes
+ * the first call, which is why its overlay always worked. An empty rect is
+ * never useful, so a recent one with the same style is kept instead -- the
+ * overlay is the only place the engine draws the text of a focused field, and
+ * without it the box looks dead. */
+static PbxOverlayStyle last_rect;
+static double last_rect_at;
+
+#define RECT_REUSE_WINDOW 3.0   /* seconds; the pair arrives within one tap */
+
 void pbx_textinput_show(JNIEnv *env, jobject self, const jvalue *a) {
     (void)self;
     t.env = env;
@@ -276,6 +289,32 @@ void pbx_textinput_show(JNIEnv *env, jobject self, const jvalue *a) {
     pbx_obj_field_float(info, "fontSize", &fsz);
     pbx_obj_field_int(info, "textColor", &color);
     pbx_obj_field_int(info, "textInputType", &ttype);
+
+    double now = mono_now();
+    int empty_rect = !have_rect || fw <= 0 || fh <= 0;
+    if (empty_rect && last_rect.active && now - last_rect_at < RECT_REUSE_WINDOW
+        && last_rect.color == (unsigned)color && last_rect.font == fsz) {
+        /* Re-focus of the field we just saw (same style, no layout yet):
+         * draw at the rect the engine gave us the first time. */
+        fx = last_rect.x;
+        fy = last_rect.y;
+        fw = last_rect.w;
+        fh = last_rect.h;
+        have_rect = 1;
+        if (t.trace)
+            fprintf(stderr, "[text] empty rect, reusing %.0f,%.0f %.0fx%.0f\n",
+                    fx, fy, fw, fh);
+    } else if (!empty_rect) {
+        last_rect.active = 1;
+        last_rect.x = fx;
+        last_rect.y = fy;
+        last_rect.w = fw;
+        last_rect.h = fh;
+        last_rect.font = fsz;
+        last_rect.color = (unsigned)color;
+        last_rect_at = now;
+    }
+
     memset(&t.ov, 0, sizeof t.ov);
     t.ov.active = have_rect && fw > 0 && fh > 0;
     t.ov.x = fx;

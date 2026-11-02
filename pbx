@@ -5,6 +5,8 @@
   ./pbx login [COOKIE]       store a .ROBLOSECURITY session for the next run
   ./pbx logout               forget the stored session
   ./pbx run [-- args...]     build the loader window and start the engine
+  ./pbx open <roblox://...>  join the experience a Roblox link names (xdg-open)
+  ./pbx server <placeId>     print a public server id for a place (Play button)
   ./pbx shot [out.png]       grab the running window's current frame
   ./pbx join <placeId>       start a game directly (skip the UI)
   ./pbx probe                dlopen + JNI_OnLoad only (no window)
@@ -29,25 +31,44 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "tools"))
 
-from common import axml_version_name, ensure_dir, load_config, resolve  # noqa: E402
+from common import (  # noqa: E402
+    axml_version_name,
+    cache_root,
+    config_path,
+    data_root,
+    ensure_dir,
+    is_installed,
+    load_config,
+    resolve,
+)
 
 SETTINGS_URL = "https://clientsettingscdn.roblox.com/v2/settings/application/AndroidApp"
-SETTINGS_CACHE = "workspace/cache/clientsettings.json"
-SETTINGS_SIG_CACHE = "workspace/cache/clientsettings.sig"
-BTID_FILE = "workspace/data/auth/browsertrackerid.txt"
+SETTINGS_CACHE = cache_root() / "clientsettings.json"
+SETTINGS_SIG_CACHE = cache_root() / "clientsettings.sig"
+# Everything mutable (session, tracker id, engine files, screenshots) lives
+# under one writable root: workspace/data in the dev tree, $XDG_DATA_HOME/
+# penguinblox (or $PBX_DATA_DIR) when installed — the loader gets the same
+# value as PBX_DATA_DIR, see runtime/loader/main.c.
+DATA = data_root()
+BTID_FILE = DATA / "auth/browsertrackerid.txt"
 # The session drop-point: bootstrap.c reads this file when no PBX_COOKIE_FILE
 # is set, so anything the login command writes here is picked up by the next
 # `./pbx run` (and by `./pbx join`) with no environment variables at all.
-SHOTS_DIR = "workspace/data/shots"
-COOKIE_FILE = "workspace/data/auth/roblosecurity.txt"
-ACCOUNT_FILE = "workspace/data/auth/account.json"
+SHOTS_DIR = DATA / "shots"
+COOKIE_FILE = DATA / "auth/roblosecurity.txt"
+ACCOUNT_FILE = DATA / "auth/account.json"
 AUTH_URL = "https://users.roblox.com/v1/users/authenticated"
 # The app shell's own persisted state (UserId/Username/...). The engine keeps it
 # in LocalStorage/appStorage.json; on Android the Java account manager writes it
 # after a login. Without it the shell shows its account picker with "Signed out"
 # even though the CookieJar has a valid session, and never routes to Home.
-APPSTORAGE_FILE = "workspace/data/files/appData/LocalStorage/appStorage.json"
-APPSTORAGE_SEED = "workspace/data/files/appData/LocalStorage/appStorage.json.fresh"
+APPSTORAGE_FILE = DATA / "files/appData/LocalStorage/appStorage.json"
+# Seed for a data dir the engine has never run against (fresh install): the 7
+# default keys the engine writes itself on first run, captured from a real
+# client. Tracked in config/ because the workspace tree is gitignored, so a
+# fresh clone+install can still seed the app-shell state on `login`.
+APPSTORAGE_SEED = DATA / "files/appData/LocalStorage/appStorage.json.fresh"
+APPSTORAGE_SEED_PKG = ROOT / "config/appStorage.fresh.json"
 
 
 def step_fetch() -> None:
@@ -104,18 +125,18 @@ def step_status() -> None:
 
     cfg = load_config()
     rows = [
-        ("apk in cache", resolve("workspace/cache/apk")),
+        ("apk in cache", cache_root() / "apk"),
         ("apk extracted", resolve("workspace/apk/lib/arm64-v8a/libroblox.so")),
         ("engine patched", resolve("workspace/patched/lib/arm64-v8a/libroblox.so")),
         ("compat dir", resolve("workspace/compat")),
         ("loader built", resolve("workspace/bin/loader")),
         ("compat report", resolve("logs/compat-report.json")),
     ]
-    print(f"root: {ROOT}")
+    print(f"root: {ROOT}  data: {DATA}")
     for label, path in rows:
         rel = path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
         print(f"  {'ok ' if path.exists() else '-- '} {label:<16} {rel}")
-    state = resolve("workspace/cache/state.json")
+    state = cache_root() / "state.json"
     if state.is_file():
         try:
             data = json.loads(state.read_text())
@@ -163,7 +184,7 @@ def roblox_version() -> str:
                 return name
         except (OSError, ValueError, IndexError, struct.error):
             pass
-    m = re.search(r"_(\d[\d.]*)-\d+_", " ".join(p.name for p in resolve("workspace/cache/apk").glob("*.apk")))
+    m = re.search(r"_(\d[\d.]*)-\d+_", " ".join(p.name for p in (cache_root() / "apk").glob("*.apk")))
     return m.group(1) if m else "0.0.0.0"
 
 
@@ -378,6 +399,8 @@ def apply_account_state(account: dict | None) -> bool:
         base = path
     elif resolve(APPSTORAGE_SEED).is_file():
         base = resolve(APPSTORAGE_SEED)
+    elif APPSTORAGE_SEED_PKG.is_file():
+        base = APPSTORAGE_SEED_PKG
     else:
         return False
     try:
@@ -587,6 +610,10 @@ def loader_env(boot_level: str) -> dict[str, str]:
         str(compat) + ((":" + env["LD_LIBRARY_PATH"]) if env.get("LD_LIBRARY_PATH") else "")
     )
     env["PBX_ROOT"] = str(ROOT)
+    # Writable data root: identical for the CLI and the loader (auth, engine
+    # files, caches, screenshots). See tools/common.py data_root().
+    env["PBX_DATA_DIR"] = str(DATA)
+    env["PBX_CACHE_DIR"] = str(cache_root())
     # setdefault: an explicit PBX_BACKEND/PBX_BOOT_LEVEL in the environment wins
     # over the config file and the command's own default.
     env.setdefault("PBX_BACKEND", cfg["runtime"].get("display", "auto"))
@@ -775,6 +802,7 @@ def step_scan(args: list[str]) -> None:
 
 
 JOIN_OPTS = {
+    "instance": "PBX_JOIN_GAME_INSTANCE",
     "universe": "PBX_JOIN_UNIVERSE",
     "user": "PBX_JOIN_USER",
     "username": "PBX_JOIN_USERNAME",
@@ -784,6 +812,75 @@ JOIN_OPTS = {
     "link-code": "PBX_JOIN_LINK_CODE",
     "launch-data": "PBX_JOIN_LAUNCH_DATA",
 }
+
+SERVERS_API = "https://games.roblox.com/v1/games/{place}/servers/Public?limit=100&sortOrder=Asc"
+UNIVERSE_API = "https://apis.roblox.com/universes/v1/places/{place}/universe"
+
+
+def http_json(url: str, timeout: int = 10) -> dict:
+    """GET a Roblox public endpoint as the Android client (no session needed)."""
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": f"Roblox/Android/{roblox_version()}",
+                 "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read())
+
+
+def resolve_join_target(place: str, universe: str | None = None) -> dict[str, str]:
+    """Pick the server a server-list tap would pick, for a plain place join.
+
+    The engine's own matchmaking (`joinRequestType 2`, no `gameId`) is broken in
+    this build: the task never reaches the join request and the app shows its
+    "Unknown Status" dialog after ~20 s.  Naming a server works — the app does
+    that when a server-list entry is tapped (`gameInstanceId` -> `gameId`,
+    `joinRequestType 3`) — so a plain place join resolves a public server from
+    the same list the Servers tab renders and hands the engine that id.
+
+    Returns the PBX_JOIN_* variables to set (empty when the list is
+    unavailable: the caller then keeps the old matchmake behaviour).
+    """
+    out: dict[str, str] = {}
+    try:
+        if not universe:
+            body = http_json(UNIVERSE_API.format(place=place))
+            if body.get("universeId"):
+                out["PBX_JOIN_UNIVERSE"] = str(body["universeId"])
+        body = http_json(SERVERS_API.format(place=place))
+    except Exception as exc:                # offline, rate-limited, private place
+        print(f"join: server list unavailable ({exc}); using matchmaking",
+              file=sys.stderr)
+        return {}
+    servers = [s for s in (body.get("data") or []) if s.get("id")]
+
+    def key(s: dict) -> tuple:
+        full = int(s.get("playing", 0)) >= int(s.get("maxPlayers", 0))
+        return (full, int(s.get("ping") or 10 ** 6))
+
+    servers.sort(key=key)
+    if not servers:
+        print("join: place lists no public servers; using matchmaking",
+              file=sys.stderr)
+        return out
+    chosen = servers[0]
+    out["PBX_JOIN_GAME_INSTANCE"] = chosen["id"]
+    print(f"join: server {chosen['id']} "
+          f"({chosen.get('playing', '?')}/{chosen.get('maxPlayers', '?')}, "
+          f"ping {chosen.get('ping', '?')})", file=sys.stderr)
+    return out
+
+
+def with_instance(url: str, instance: str) -> str:
+    """Add gameInstanceId to a Roblox link (legacy roblox://placeId=… too)."""
+    from urllib.parse import quote, urlparse, urlunparse
+
+    u = urlparse(url)
+    if u.scheme in ("roblox", "robloxmobile") and not u.query and "=" in u.netloc:
+        query = u.netloc + "&gameInstanceId=" + quote(instance, safe="")
+        return urlunparse(u._replace(netloc="experiences/start", query=query))
+    sep = "&" if u.query else "?"
+    return url + sep + "gameInstanceId=" + quote(instance, safe="")
 
 
 def step_join(args: list[str]) -> None:
@@ -796,9 +893,17 @@ def step_join(args: list[str]) -> None:
     no UI interaction needed (straight to the loading screen, like a deeplink
     launch).
 
-    Extra options are `key=value`: universe=, user=, username=, at=<seconds>,
-    type=, access-code=, link-code=, launch-data=.  Anything else is passed
-    through to the loader (e.g. `-- --probe`).
+    Extra options are `key=value`: instance= (server GUID), universe=, user=,
+    username=, at=<seconds>, type=, access-code=, link-code=, launch-data=.
+    Anything else is passed through to the loader (e.g. `-- --probe`).
+
+    `instance=` joins that exact server: the loader forwards it as the
+    engine's `gameId` and reports `joinRequestType 3`, like a server-list link.
+    Without it, the engine's own matchmaking (`joinRequestType 2`) stalls
+    before sending a request and the app ends on "Unknown Status", so a plain
+    join first picks a public server from the place's server list (the same
+    list the Servers tab shows) and passes it as `instance=`. `type=2` keeps
+    the old matchmaking path.
     """
     if not args:
         raise SystemExit("join: usage: ./pbx join <placeId> [universe=N user=N at=S ...]")
@@ -815,7 +920,115 @@ def step_join(args: list[str]) -> None:
             raise SystemExit(f"join: unknown option {key!r} (try one of {', '.join(JOIN_OPTS)})")
         os.environ[env_name] = value
         args.remove(kv)
+    # A plain place join matchmakes (joinRequestType 2), which this build never
+    # completes; pick a public server instead unless the caller named one or
+    # forced a request type (type=2 keeps the old behaviour for experiments).
+    if not os.environ.get("PBX_JOIN_GAME_INSTANCE") and "PBX_JOIN_TYPE" not in os.environ:
+        os.environ.update(resolve_join_target(place, os.environ.get("PBX_JOIN_UNIVERSE")))
     step_run(args, probe=False)
+
+
+def parse_join_url(url: str) -> dict[str, str]:
+    """Map a roblox:// (or games/start web) link to PBX_JOIN_* variables.
+
+    Accepted shapes — the same ones the engine's own deep-link parser takes
+    (runtime/loader/browser.c):
+      roblox://experiences/start?placeId=..&gameInstanceId=..
+      roblox://placeId=..            (legacy form)
+      robloxmobile://...
+      https://www.roblox.com/games/start?placeId=..&gameInstanceId=..
+    """
+    from urllib.parse import parse_qs, unquote, urlparse
+
+    u = urlparse(url.strip())
+    if u.scheme in ("roblox", "robloxmobile"):
+        # roblox://experiences/start?x=y -> path "experiences/start", query "x=y";
+        # roblox://placeId=123          -> netloc "placeId", no query at all.
+        query = u.query
+        if not query and u.netloc and "=" in u.netloc:
+            query = u.netloc
+        params = {k: v[0] for k, v in parse_qs(query).items()}
+    elif u.scheme in ("http", "https") and "roblox.com/" in (u.netloc + u.path):
+        params = {k: v[0] for k, v in parse_qs(u.query).items()}
+    else:
+        raise SystemExit(
+            f"open: not a Roblox link: {url!r}\n"
+            "  expected roblox://experiences/start?placeId=... (or a roblox.com/games/start URL)")
+    if not params.get("placeId") and not params.get("gameInstanceId"):
+        raise SystemExit(f"open: link carries no placeId: {url!r}")
+    mapping = {
+        "placeId": "PBX_JOIN_PLACE",
+        "gameId": "PBX_JOIN_UNIVERSE",
+        "userId": "PBX_JOIN_USER",
+        "gameInstanceId": "PBX_JOIN_GAME_INSTANCE",
+        "accessCode": "PBX_JOIN_ACCESS_CODE",
+        "linkCode": "PBX_JOIN_LINK_CODE",
+        "launchData": "PBX_JOIN_LAUNCH_DATA",
+    }
+    env = {}
+    for key, env_name in mapping.items():
+        value = unquote(params.get(key, "")).strip()
+        if value:
+            env[env_name] = value
+    return env
+
+
+def step_open(args: list[str]) -> None:
+    """`./pbx open <url>`: join the experience a Roblox link names.
+
+    This is what the desktop's `roblox://` scheme handler runs (install.sh
+    registers it with xdg-open), so clicking a server/friend link anywhere on
+    the system lands in PenguinBlox.
+
+    With a client already running the URL is handed to it (the loader's .join
+    request file, drained on the main thread like ./pbx tap); otherwise a new
+    client boots straight into the join, like `./pbx join`.
+    """
+    if len(args) != 1:
+        raise SystemExit("open: usage: ./pbx open <roblox://...>")
+    url = args[0]
+    env = parse_join_url(url)
+    # A link without a server (a plain place link, e.g. the Play button's
+    # website URL) would matchmake and fail; resolve a public server first, the
+    # same choice the server list offers.
+    if env.get("PBX_JOIN_PLACE") and not env.get("PBX_JOIN_GAME_INSTANCE"):
+        extra = resolve_join_target(env["PBX_JOIN_PLACE"], env.get("PBX_JOIN_UNIVERSE"))
+        env.update(extra)
+        if extra.get("PBX_JOIN_GAME_INSTANCE"):
+            url = with_instance(url, extra["PBX_JOIN_GAME_INSTANCE"])
+    running = subprocess.run(["pgrep", "-x", "Main"], capture_output=True).returncode == 0
+    if running:
+        request = Path(str(shot_base()) + ".join")
+        ensure_dir(request.parent)
+        request.write_text(url + "\n")
+        print(f"open: handed to the running client: {url}")
+        return
+    os.environ.update(env)
+    if "PBX_JOIN_PLACE" not in os.environ:
+        # A gameInstanceId-only link: the engine can resolve the place from the
+        # instance, but our join path needs a place id to arm StartGameParams.
+        raise SystemExit("open: link has a gameInstanceId but no placeId; "
+                         "use the full games/start link")
+    print(f"open: starting the client for {url}")
+    step_run([], probe=False)
+
+
+def step_server(args: list[str]) -> None:
+    """`./pbx server <placeId>`: print one public server id for a place.
+
+    This backs the Play button.  The launch payload names only a place, and the
+    engine's own matchmaking (`joinRequestType 2`) never completes in this
+    build, so the loader asks this command for the server the Servers tab would
+    offer and joins it (`joinRequestType 3`).  Only the GUID is written to
+    stdout — the loader reads it through a pipe — and every diagnostic goes to
+    stderr.
+    """
+    if len(args) != 1 or not args[0].isdigit():
+        raise SystemExit("server: usage: ./pbx server <placeId>")
+    instance = resolve_join_target(args[0]).get("PBX_JOIN_GAME_INSTANCE")
+    if not instance:
+        raise SystemExit("server: no public server found for this place")
+    print(instance)
 
 
 def step_run(loader_args: list[str], probe: bool) -> None:
@@ -837,17 +1050,21 @@ def step_run(loader_args: list[str], probe: bool) -> None:
     # window (and its engine data-dir lock) alive.
     # `run` boots all the way to the render view (level 5); `probe` stops after
     # the settings/bootstrap natives (level 2) since it never opens a window.
-    os.chdir(str(ROOT))
+    # cwd: the engine drops scratch dirs (http/sounds/videos) relative to it,
+    # so run from the writable data root, never from a read-only install.
+    ensure_dir(DATA)
+    os.chdir(str(DATA))
     os.execvpe(cmd[0], cmd, loader_env("2" if probe else "5"))
 
 
 ALL = [("fetch", step_fetch), ("extract", step_extract), ("patch", step_patch),
        ("build", step_build), ("compat", step_compat), ("check", step_check)]
 def main(argv: list[str]) -> None:
+    rest = argv[1:]
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(__doc__.strip())
-        raise SystemExit(0 if argv else 2)
-    cmd, rest = argv[0], argv[1:]
+        step_run(rest, probe=False)
+    cmd = argv[0]
 
     if cmd == "all":
         for name, fn in ALL:
@@ -877,6 +1094,10 @@ def main(argv: list[str]) -> None:
         step_scan(rest)
     elif cmd == "join":
         step_join(rest)
+    elif cmd == "open":
+        step_open(rest)
+    elif cmd == "server":
+        step_server(rest)
     elif cmd == "login":
         step_login(rest)
     elif cmd == "logout":

@@ -443,12 +443,66 @@ int pbx_join_start(void *handle) {
     return (int)r;
 }
 
+/* ---- public server resolution for a place-only request ----
+ * The Play button's launch payload names only a placeId, so the request would
+ * be joinRequestType 2 ("matchmake me"), which never completes in this build
+ * (see the header comment).  The Servers tab works because it names a server
+ * (joinRequestType 3), so ask the CLI — the `pbx` process that started this
+ * loader, found through PBX_ROOT — for the same choice.  It prints just the
+ * GUID on stdout and its diagnostics on stderr.  Every failure is silent and
+ * leaves the request as it was (matchmaking), so this cannot break a join. */
+static int is_server_guid(const char *s) {
+    if (!s || strlen(s) != 36) return 0;
+    for (int i = 0; i < 36; i++) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (s[i] != '-') return 0;
+        } else if (!((s[i] >= '0' && s[i] <= '9') ||
+                     (s[i] >= 'a' && s[i] <= 'f') ||
+                     (s[i] >= 'A' && s[i] <= 'F'))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int resolve_public_server(long place, char *out, size_t cap) {
+    const char *root = getenv("PBX_ROOT");
+    if (!root || !*root || strchr(root, '\'')) return 0;
+    char cmd[1200];
+    snprintf(cmd, sizeof cmd,
+             "python3 '%s/pbx' server %ld 2>/dev/null", root, place);
+    FILE *p = popen(cmd, "r");
+    if (!p) return 0;
+    char line[128] = {0};
+    int ok = 0;
+    if (fgets(line, sizeof line, p)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (is_server_guid(line)) {
+            snprintf(out, cap, "%s", line);
+            ok = 1;
+        }
+    }
+    pclose(p);
+    return ok;
+}
+
 /* Browser-driven join: a `roblox://experiences/start?placeId=...` deep link
  * from the server list.  The deep link's gameInstanceId names the server to
- * join and is forwarded to StartGameParams.gameId (see jg_gameId). */
+ * join and is forwarded to StartGameParams.gameId (see jg_gameId).  A link
+ * that names only a place gets one resolved first (resolve_public_server). */
 int pbx_join_start_request(void *handle, const PbxJoinRequest *req) {
     if (!req || req->place_id <= 0) return 0;
     g_req = *req;
+    /* Only a request that names no server and forces no type would matchmake.
+     * Resolving one keeps the engine on the working type-3 path (the Play
+     * button, a plain place deep link). */
+    if (!g_req.game_instance_id[0] && !getenv("PBX_JOIN_TYPE")) {
+        if (resolve_public_server(g_req.place_id, g_req.game_instance_id,
+                                  sizeof g_req.game_instance_id)) {
+            fprintf(stderr, "[join] resolved server %s for place %ld\n",
+                    g_req.game_instance_id, g_req.place_id);
+        }
+    }
     g_req_valid = 1;
     g_done = 0;
     fprintf(stderr, "[join] deep link: place=%ld instance=%s origin=%s context=%s\n",

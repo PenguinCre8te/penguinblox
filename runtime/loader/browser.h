@@ -21,6 +21,12 @@ void pbx_open_external(const char *url);
 struct PbxJoinRequest;
 int pbx_browser_take_join(struct PbxJoinRequest *out);
 
+/* Desktop-initiated join (./pbx open / xdg-open roblox://...): parse the URL
+ * (roblox://experiences/start?..., roblox://placeId=... or a
+ * games/start web link) and queue the same join the embedded page would have
+ * produced. Returns 1 when the URL was a join link. Main thread only. */
+int pbx_browser_open_url(const char *url);
+
 /* Debug aid: dump the memory around `needle` (see ./pbx scan). */
 void pbx_debug_scan(const char *needle);
 

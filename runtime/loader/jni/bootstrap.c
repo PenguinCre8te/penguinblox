@@ -142,8 +142,13 @@ char *pbx_session_cookies(void) {
     if (!file_explicit) {
         /* Conventional location, so `./pbx run` works once the session has been
          * dropped there (see implementation.md "Logging in"); absent is not an error. */
+        const char *dd = getenv("PBX_DATA_DIR");
         const char *root = getenv("PBX_ROOT");
-        if (root && *root) {
+        if (dd && *dd) {
+            snprintf(default_path, sizeof default_path,
+                     "%s/auth/roblosecurity.txt", dd);
+            if (access(default_path, R_OK) == 0) file = default_path;
+        } else if (root && *root) {
             snprintf(default_path, sizeof default_path,
                      "%s/workspace/data/auth/roblosecurity.txt", root);
             if (access(default_path, R_OK) == 0) file = default_path;

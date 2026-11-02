@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+NoDisplay=true
+Name=PenguinBlox (roblox:// link handler)
+Comment=Open roblox:// links with PenguinBlox
+Exec=penguinblox open %u
+Icon=penguinblox
+Terminal=false
+MimeType=x-scheme-handler/roblox;x-scheme-handler/robloxmobile;
