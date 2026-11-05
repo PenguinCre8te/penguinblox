@@ -43,6 +43,10 @@ void pbx_input_type(const char *text);
  * frame (the engine otherwise only swaps when something changes). */
 void pbx_input_nudge(void);
 
+/* Periodic maintenance: delete transient capture files produced within a
+ * short window after a plain '1' press when PBX_BLOCK_CAPTURE is active. */
+void pbx_capture_cleanup_tick(void);
+
 #ifdef __cplusplus
 }
 #endif

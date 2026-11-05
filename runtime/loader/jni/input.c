@@ -215,6 +215,26 @@ static void do_key(int down, int key, int meta, int repeat) {
             fprintf(stderr, "[input] key down=%d scancode=%d -> text field\n", down, key);
         return;
     }
+
+    /* Optional: when PBX_BLOCK_CAPTURE=1, note the time of a plain '1' press
+     * (scancode 2) so a short window afterward can be used to remove any
+     * transient capture files the engine writes. We still forward the key to
+     * the engine so typing/game controls work; the cleanup routine deletes the
+     * produced PNGs. This avoids losing typed characters while preventing
+     * accidental captures. */
+    if (!pbx_textinput_active()) {
+        const char *blk = getenv("PBX_BLOCK_CAPTURE");
+        if (blk && blk[0] != '\0') {
+            if (key == 2 && down) { /* evdev scancode for '1' on our mapping */
+                struct timespec tv;
+                clock_gettime(CLOCK_MONOTONIC, &tv);
+                double now = (double)tv.tv_sec + (double)tv.tv_nsec / 1e9;
+                /* keep a short cleanup window (600 ms) */
+                g_capture_block_until = now + 0.6;
+                if (g.trace) fprintf(stderr, "[input] noted plain '1' at %.3f -> block until %.3f\n", now, g_capture_block_until);
+            }
+        }
+    }
     /* `key` is the Linux scancode; the engine's table wants exactly that (see
      * the comment above) — forwarding it unchanged is the whole translation. */
     if (g.trace) {
@@ -238,6 +258,42 @@ static void do_key(int down, int key, int meta, int repeat) {
         fprintf(stderr, "\n");
     }
     g.pass_key(pbx_jni_env(), g.gl_cls, down, key, meta, repeat);
+}
+
+/* Delete transient capture files created by the engine within the recent
+ * cleanup window after a plain '1' press. Called from the main loop once per
+ * iteration. */
+void pbx_capture_cleanup_tick(void) {
+    if (g_capture_block_until <= 0) return;
+    struct timespec tv;
+    clock_gettime(CLOCK_MONOTONIC, &tv);
+    double now = (double)tv.tv_sec + (double)tv.tv_nsec / 1e9;
+    if (now < g_capture_block_until) {
+        const char *files = getenv("PBX_FILES_DIR");
+        if (!files || !*files) return;
+        char path[4096];
+        snprintf(path, sizeof path, "%s/appData/tmp-capture-storage", files);
+        DIR *d = opendir(path);
+        if (!d) return;
+        struct dirent *ent;
+        while ((ent = readdir(d))) {
+            if (ent->d_type != DT_REG) continue;
+            char fn[4600];
+            snprintf(fn, sizeof fn, "%s/%s", path, ent->d_name);
+            struct stat st;
+            if (stat(fn, &st) != 0) continue;
+            double m = (double)st.st_mtime;
+            if (m >= now - 2.0) {
+                if (unlink(fn) == 0) {
+                    if (g.trace) fprintf(stderr, "[input] removed transient capture %s\n", fn);
+                }
+            }
+        }
+        closedir(d);
+    } else {
+        /* window expired */
+        g_capture_block_until = 0;
+    }
 }
 
 static void engine_sink(const PbxInputEvent *ev, void *user) {
