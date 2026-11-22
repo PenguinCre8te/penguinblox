@@ -46,6 +46,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <dirent.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -116,6 +118,9 @@ static struct {
     struct timespec t0;
     unsigned long *swap;   /* eglwrap's swap counter, for timing diagnostics */
 } g = { .wheel_sign = -1.0f, .wheel_scale = 1.0f / 3.0f };
+
+/* short-window timestamp to allow cleanup of transient capture files */
+static double g_capture_block_until = 0.0;
 
 /* ---- keyboard: the engine wants the *scancode*, not the Android keycode ---- *
  *

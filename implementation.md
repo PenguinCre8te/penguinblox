@@ -499,6 +499,12 @@ network failure only warns and still saves the value, so it can be imported
 offline (`--no-verify` skips the check entirely). `./pbx logout` forgets the
 stored session; `./pbx status` shows whether one is present and for whom.
 
+In an installed copy these files live under `~/.local/share/penguinblox/auth`
+(or `$PBX_DATA_DIR/auth`). The embedded browser and login refresh persist the
+session there too, using an atomic mode-0600 file replacement; previously they
+wrote under the install prefix instead, so an in-app login was lost on restart.
+An already-lost session must be signed in again after updating.
+
 `login` also mirrors the verified account into the app shell's own state
 (`workspace/data/files/appData/LocalStorage/appStorage.json`: `UserId`,
 `Username`, `DisplayName`, `Membership`, `CredentialValue` and the
@@ -532,7 +538,7 @@ the jar is populated before the app shell's first request:
 
 | variable | meaning |
 |---|---|
-| `PBX_COOKIE_FILE` | file holding the session: either a bare `.ROBLOSECURITY` value or a full `k=v; k2=v2` list. Defaults to `workspace/data/auth/roblosecurity.txt` when that file exists, so `./pbx run` picks it up with no variables set (best option — keeps the value off the command line) |
+| `PBX_COOKIE_FILE` | file holding the session: either a bare `.ROBLOSECURITY` value or a full `k=v; k2=v2` list. Defaults to `$PBX_DATA_DIR/auth/roblosecurity.txt` (the development tree uses `workspace/data/auth/roblosecurity.txt`) |
 | `PBX_ROBLOSECURITY` | the `.ROBLOSECURITY` value directly; wrapped as `.ROBLOSECURITY=<value>` |
 | `PBX_COOKIES` | additional cookies, `k=v; k2=v2`, appended to whatever the above produce |
 | `PBX_COOKIE_URL` | engine argument 1 (default `https://www.roblox.com`) |

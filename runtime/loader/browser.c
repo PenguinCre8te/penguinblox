@@ -386,23 +386,50 @@ int pbx_browser_persist_session(void) {
     return wrote;
 }
 
+/* Match bootstrap.c's default session location, including installed XDG data. */
+static int session_path(char *dir, size_t dircap, char *path, size_t pathcap) {
+    const char *data = getenv("PBX_DATA_DIR");
+    const char *root = getenv("PBX_ROOT");
+    int n;
+    if (data && *data)
+        n = snprintf(dir, dircap, "%s/auth", data);
+    else if (root && *root)
+        n = snprintf(dir, dircap, "%s/workspace/data/auth", root);
+    else
+        return 0;
+    if (n < 0 || (size_t)n >= dircap) return 0;
+    n = snprintf(path, pathcap, "%s/roblosecurity.txt", dir);
+    return n >= 0 && (size_t)n < pathcap;
+}
+
 static void persist_value(const char *p, size_t n) {
     if (!p || n < 32) return;
-    const char *root = getenv("PBX_ROOT");
-    if (!root || !*root) return;
     char dir[4096], path[4200];
-    snprintf(dir, sizeof dir, "%s/workspace/data/auth", root);
-    snprintf(path, sizeof path, "%s/roblosecurity.txt", dir);
-    mkdir(dir, 0755);
-    FILE *f = fopen(path, "wb");
-    if (!f) {
-        BL("cannot persist session cookie to %s\n", path);
+    if (!session_path(dir, sizeof dir, path, sizeof path)) return;
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+        BL("cannot create session directory %s: %s\n", dir, strerror(errno));
         return;
     }
-    fwrite(p, 1, n, f);
-    fputc('\n', f);
-    fclose(f);
-    chmod(path, 0600);
+    char tmp[4200];
+    if (snprintf(tmp, sizeof tmp, "%s/.session-XXXXXX", dir) >= (int)sizeof tmp) return;
+    int fd = mkstemp(tmp);
+    if (fd < 0) {
+        BL("cannot persist session cookie to %s: %s\n", path, strerror(errno));
+        return;
+    }
+    FILE *f = fdopen(fd, "wb");
+    if (!f) {
+        close(fd);
+        unlink(tmp);
+        return;
+    }
+    int ok = fwrite(p, 1, n, f) == n && fputc('\n', f) != EOF;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok || rename(tmp, path) != 0) {
+        BL("cannot persist session cookie to %s: %s\n", path, strerror(errno));
+        unlink(tmp);
+        return;
+    }
     BL("session cookie updated (%zu bytes) -> %s\n", n, path);
 }
 
@@ -441,10 +468,8 @@ static int cookie_value_ok(const char *v, size_t n) {
 static char *scan_session_cookie(size_t *out_len) {
     char cur[8192] = {0};
     size_t cur_len = 0;
-    const char *root = getenv("PBX_ROOT");
-    if (root && *root) {
-        char path[4200];
-        snprintf(path, sizeof path, "%s/workspace/data/auth/roblosecurity.txt", root);
+    char dir[4096], path[4200];
+    if (session_path(dir, sizeof dir, path, sizeof path)) {
         FILE *f = fopen(path, "rb");
         if (f) {
             cur_len = fread(cur, 1, sizeof cur - 1, f);
