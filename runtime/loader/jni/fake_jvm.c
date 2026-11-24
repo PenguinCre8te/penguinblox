@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #include "fake_jvm.h"
 #include "browser.h"
+#include "android_abi.h"
 
 #include <time.h>
 
@@ -965,7 +966,7 @@ static jobject impl_System_getProperty(JNIEnv *e, jobject self, const jvalue *a)
     const char *val = NULL;
     if (!key) key = strdup("");
     if (strcmp(key, "os.name") == 0) val = "Linux";
-    else if (strcmp(key, "os.arch") == 0) val = "aarch64";
+    else if (strcmp(key, "os.arch") == 0) val = PBX_JAVA_OS_ARCH;
     else if (strcmp(key, "os.version") == 0) val = "7.1";
     else if (strcmp(key, "file.separator") == 0) val = "/";
     else if (strcmp(key, "path.separator") == 0) val = ":";

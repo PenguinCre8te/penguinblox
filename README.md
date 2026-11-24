@@ -1,6 +1,7 @@
 # PenguinBlox
 
-Run the Roblox Android client natively on aarch64 (ARM64) desktop Linux.
+Run the Roblox Android client natively on desktop Linux using a matching Android
+ABI (the default configuration is x86_64).
 
 PenguinBlox does not emulate Android. It loads the **real** `libroblox.so`
 from the official APK into a normal glibc process and supplies the missing
@@ -15,7 +16,7 @@ plays game audio through PulseAudio.
 
 ## Requirements
 
-* aarch64 Linux with glibc (developed on Ubuntu 25.04, Mesa 25.2, KDE/Wayland)
+* x86_64 or aarch64 Linux with glibc (developed on Ubuntu 25.04, Mesa 25.2, KDE/Wayland)
 * `cmake`, a C compiler, `python3`
 * `libwayland-dev`, `wayland-protocols`, `libx11-dev`, `libfreetype-dev`,
   `libpulse-dev`

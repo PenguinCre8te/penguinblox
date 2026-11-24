@@ -280,7 +280,9 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
     (void)kb; (void)serial; (void)time;
     WlPriv *p = data;
     int down = (state == WL_KEYBOARD_KEY_STATE_PRESSED);
-    int repeat = (state == WL_KEYBOARD_KEY_STATE_REPEATED);
+    /* Wayland sends only pressed/released; clients synthesize repeats from
+     * wl_keyboard.repeat_info. */
+    int repeat = 0;
     trace_ev("kb.key", 0, 0, 0, 0, (int)key, down);
     pbx_input_emit(&(PbxInputEvent){.kind = PBX_EV_KEY, .key = key,
                                     .pressed = down, .repeat = repeat});

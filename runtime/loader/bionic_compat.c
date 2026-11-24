@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <sys/socket.h>
@@ -400,6 +401,7 @@ void __libc_init(void *raw_stack, void *on_exit, int argc, char **argv, void *fi
  * AArch64 FP chain manually (x29 -> [x29], [x29+8] = saved LR) and print
  * raw return addresses with library-relative offsets. */
 static void pbx_walk_fp(void) {
+#if defined(__aarch64__)
     uint64_t fp;
     __asm__ volatile("mov %0, x29" : "=r"(fp));
     fprintf(stderr, "[abort] FP chain:\n");
@@ -417,6 +419,12 @@ static void pbx_walk_fp(void) {
         if (fp_clean <= fp && i > 0) break; /* frame didn't advance — corrupt */
         fp = fp_clean;
     }
+#else
+    void *frames[64];
+    int count = backtrace(frames, (int)(sizeof frames / sizeof frames[0]));
+    fprintf(stderr, "[abort] host backtrace:\n");
+    backtrace_symbols_fd(frames, count, STDERR_FILENO);
+#endif
 }
 
 /* --- pthread TLS interposer: trace allocator key state (PBX_DEBUG_TLS=1) --- */
@@ -454,15 +462,7 @@ void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
     static void *(*real_mmap)(void *, size_t, int, int, int, off_t);
     if (mmap_reent) {
         /* recursion during dlsym init: raw syscall */
-        register long x0 __asm__("x0") = (long)addr;
-        register long x1 __asm__("x1") = (long)length;
-        register long x2 __asm__("x2") = prot;
-        register long x3 __asm__("x3") = flags;
-        register long x4 __asm__("x4") = fd;
-        register long x5 __asm__("x5") = offset;
-        register long x8 __asm__("x8") = 222; /* __NR_mmap */
-        __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory");
-        return (void *)x0;
+        return (void *)syscall(SYS_mmap, addr, length, prot, flags, fd, offset);
     }
     mmap_reent = 1;
     if (!real_mmap) real_mmap = dlsym(RTLD_NEXT, "mmap");
@@ -513,6 +513,7 @@ long sysconf(int name) {
 }
 
 void abort(void) {
+#if defined(__aarch64__)
     uint64_t x0, x1, x2, x3, x19, x20, x21, x22, x23, x24, lr;
     __asm__ volatile(
         "mov %0, x0\n\tmov %1, x1\n\tmov %2, x2\n\tmov %3, x3\n\t"
@@ -545,6 +546,10 @@ void abort(void) {
         fprintf(stderr, "  arena+0x18 extent @0x6a45f18: %p  (once-flag)\n",
                 *(void **)(base + 0x6a45f18UL));
     }
+#else
+    void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
+    fprintf(stderr, "\n[abort] abort() called (return address %p)\n", caller);
+#endif
     pbx_walk_fp();
     fflush(stderr);
     static void (*real_abort)(void);

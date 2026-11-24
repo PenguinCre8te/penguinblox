@@ -37,7 +37,8 @@ def save_state(state: dict) -> None:
     tmp.replace(p)
 
 
-def record_apk(path: Path, version: str | None, source: str) -> dict:
+def record_apk(path: Path, version: str | None, source: str,
+               source_url: str | None = None) -> dict:
     """Store an APK in the cache dir (hardlink/copy) and record its metadata."""
     ensure_dir(apk_store_dir())
     dest = apk_store_dir() / path.name
@@ -58,6 +59,7 @@ def record_apk(path: Path, version: str | None, source: str) -> dict:
         "size": dest.stat().st_size,
         "version": version or parse_version(dest.name),
         "source": source,
+        "source_url": source_url,
         "fetched_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
     state = load_state()

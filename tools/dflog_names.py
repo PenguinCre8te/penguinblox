@@ -27,7 +27,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import resolve  # noqa: E402
+from common import load_config, resolve  # noqa: E402
 
 STR_X9_X8_8 = 0xF9000509
 
@@ -131,8 +131,9 @@ def scan(path: Path) -> list[tuple[int, int | None, str]]:
 
 
 def main() -> int:
+    abi = load_config()["runtime"]["abis"][0]
     lib = Path(sys.argv[1]) if len(sys.argv) > 1 else \
-        resolve("workspace/apk/lib/arm64-v8a/libroblox.so")
+        resolve(f"workspace/apk/lib/{abi}/libroblox.so")
     if not lib.is_file():
         print(f"no such library: {lib}", file=sys.stderr)
         return 2

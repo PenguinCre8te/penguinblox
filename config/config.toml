@@ -3,15 +3,17 @@
 [apk]
 # Source priority: local files matching `local_glob` -> apkmirror_url -> apkmirror scrape
 # -> environment variable PBX_APK_URL.
-local_glob = "com.roblox.client_*.apk"
-apkmirror_url = "https://www.apkmirror.com/wp-content/themes/APKMirror/download.php?id=16543726&key=fcc2c5d43f587d16f5fd4ec9b1db4f9cf5971c41&forcebaseapk=true"
+local_glob = "com.roblox.client_*"
+apkmirror_url = "https://www.apkmirror.com/apk/roblox-corporation/roblox/roblox-2-682-1541-release/roblox-2-682-1541-android-apk-download/download/?key=c46e76c231ad896cffecbec3d6209d2689bbb2a4"
+# APKM detail page used to refresh the expiring download key above.
+apkmirror_page_url = "https://www.apkmirror.com/apk/roblox-corporation/roblox/roblox-2-682-1541-release/roblox-2-682-1541-android-apk-download/"
 # Scrape fallback: APKMirror release listing for the package.
 apkmirror_package = "roblox"
-user_agent = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+user_agent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 
 [runtime]
 # Which ABIs to extract from the APK (first is the one we run).
-abis = ["arm64-v8a"]
+abis = ["x86_64"]
 # Backend: auto | wayland | x11
 display = "auto"
 # Device profile the app sees: "desktop" (desktop UI, keyboard + mouse, the

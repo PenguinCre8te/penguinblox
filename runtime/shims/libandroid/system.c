@@ -7,6 +7,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "android_abi.h"
+
 /* bionic: PROP_NAME_MAX=32, PROP_VALUE_MAX=92 */
 #define PBX_PROP_NAME_MAX  32
 #define PBX_PROP_VALUE_MAX 92
@@ -21,10 +23,10 @@ static const struct {
     {"ro.build.version.codename", "REL"},
     {"ro.build.id", "UP1A.231005.007"},
     {"ro.build.display.id", "penguinblox"},
-    {"ro.product.cpu.abi", "arm64-v8a"},
-    {"ro.product.cpu.abilist", "arm64-v8a,armeabi-v7a,armeabi"},
-    {"ro.product.cpu.abilist64", "arm64-v8a"},
-    {"ro.product.cpu.abilist32", "armeabi-v7a,armeabi"},
+    {"ro.product.cpu.abi", PBX_ANDROID_ABI},
+    {"ro.product.cpu.abilist", PBX_ANDROID_ABILIST},
+    {"ro.product.cpu.abilist64", PBX_ANDROID_ABILIST64},
+    {"ro.product.cpu.abilist32", PBX_ANDROID_ABILIST32},
     {"ro.product.manufacturer", "Google"},
     {"ro.product.brand", "generic"},
     {"ro.product.model", "PenguinBlox"},

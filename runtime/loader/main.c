@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "anw_contract.h"
+#include "android_abi.h"
 #include "browser.h"
 #include "fake_jvm.h"
 #include "input.h"
@@ -286,7 +287,8 @@ int main(int argc, char **argv) {
         snprintf(cachedir, sizeof cachedir, "%s/workspace/data/cache", root);
         snprintf(prefspath, sizeof prefspath, "%s/workspace/data/files/preferences.json", root);
     }
-    snprintf(libpath, sizeof libpath, "%s/workspace/patched/lib/arm64-v8a/libroblox.so", root);
+    snprintf(libpath, sizeof libpath, "%s/workspace/patched/lib/%s/libroblox.so",
+             root, PBX_ANDROID_ABI);
 
     mkdir_p(files);
     mkdir_p(external);
@@ -348,7 +350,8 @@ int main(int argc, char **argv) {
     };
     char sib[4096];
     for (int i = 0; k_siblings[i]; i++) {
-        snprintf(sib, sizeof sib, "%s/workspace/patched/lib/arm64-v8a/%s", root, k_siblings[i]);
+        snprintf(sib, sizeof sib, "%s/workspace/patched/lib/%s/%s", root,
+                 PBX_ANDROID_ABI, k_siblings[i]);
         if (dlopen(sib, RTLD_NOW | RTLD_GLOBAL) == NULL)
             fprintf(stderr, "[loader] sibling dlopen failed %s: %s\n", k_siblings[i], dlerror());
     }

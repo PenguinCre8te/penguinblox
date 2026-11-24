@@ -19,7 +19,7 @@
  * libs bind to these instead of glibc. glibc internals do not route through
  * the executable's PLT, so the rest of the process is unaffected.
  *
- * Kernel aarch64 struct sigaction:
+ * Kernel LP64 struct sigaction (aarch64 and x86_64):
  *   void *handler; unsigned long flags; void *restorer; unsigned long mask;
  */
 #define _GNU_SOURCE
@@ -53,8 +53,9 @@ struct pbx_kernel_sigaction {
     unsigned long sa_mask;
 };
 
-/* arm64 rt_sigreturn: mov x8, #139; svc #0 (no prologue; pure asm) */
+/* rt_sigreturn restorer: no prologue, so the kernel sees the signal frame. */
 extern void pbx_restore_rt(void);
+#if defined(__aarch64__)
 __asm__(
     ".global pbx_restore_rt\n"
     ".type pbx_restore_rt, %function\n"
@@ -62,6 +63,17 @@ __asm__(
     "    mov x8, #139\n"
     "    svc #0\n"
     ".size pbx_restore_rt, .-pbx_restore_rt\n");
+#elif defined(__x86_64__)
+__asm__(
+    ".global pbx_restore_rt\n"
+    ".type pbx_restore_rt, @function\n"
+    "pbx_restore_rt:\n"
+    "    mov $15, %rax\n"
+    "    syscall\n"
+    ".size pbx_restore_rt, .-pbx_restore_rt\n");
+#else
+#error "signal compatibility supports only aarch64 and x86_64 hosts"
+#endif
 
 static int pbx_rt_sigaction(int sig, const struct pbx_bionic_sigaction *act,
                             struct pbx_bionic_sigaction *oact) {

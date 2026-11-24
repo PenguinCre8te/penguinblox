@@ -11,15 +11,17 @@
 from __future__ import annotations
 
 import os
+import platform
 from pathlib import Path
 
-from common import ensure_dir, get_logger, resolve
+from common import ensure_dir, get_logger, load_config, resolve
 
 log = get_logger("compat")
 
 BUILD_SHIMS = resolve("build/shims")
 COMPAT = resolve("workspace/compat")
-PATCHED_ABI_DIRS = [resolve("workspace/patched/lib/arm64-v8a")]
+ABI = load_config()["runtime"]["abis"][0]
+PATCHED_ABI_DIRS = [resolve(f"workspace/patched/lib/{ABI}")]
 
 # shim wrappers built by CMake (name -> expected file)
 WRAPPERS = [
@@ -32,12 +34,14 @@ WRAPPERS = [
     "libOpenMAXAL.so",
 ]
 
-SYSTEM_DIRS = [
-    Path("/usr/lib/aarch64-linux-gnu"),
-    Path("/lib/aarch64-linux-gnu"),
-    Path("/usr/lib"),
-    Path("/lib"),
-]
+MACHINE_TRIPLET = {
+    "x86_64": "x86_64-linux-gnu",
+    "aarch64": "aarch64-linux-gnu",
+}.get(platform.machine())
+SYSTEM_DIRS = (
+    [Path(f"/usr/lib/{MACHINE_TRIPLET}"), Path(f"/lib/{MACHINE_TRIPLET}")]
+    if MACHINE_TRIPLET else []
+) + [Path("/usr/lib"), Path("/lib")]
 
 
 def is_elf(path: Path) -> bool:

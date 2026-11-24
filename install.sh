@@ -25,7 +25,10 @@ REPO="https://github.com/PenguinCre8te/penguinblox.git"
 say() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 die() { printf 'install: %s\n' "$*" >&2; exit 1; }
 
-[ "$(uname -m)" = "aarch64" ] || die "PenguinBlox runs the ARM64 Android engine: aarch64 required (got $(uname -m))"
+case "$(uname -m)" in
+    aarch64|x86_64) ;;
+    *) die "PenguinBlox supports aarch64 and x86_64 hosts (got $(uname -m))" ;;
+esac
 
 # --- build dependencies -----------------------------------------------------
 # The loader needs Wayland/X11/Freetype/Pulse; the embedded browser (GTK4 +
@@ -111,8 +114,8 @@ done
 # cache (a build input) and would double the installed size.
 sb mkdir -p "$PREFIX/workspace/patched"
 sb cp -r "$SRC/workspace/patched/lib" "$PREFIX/workspace/patched/"
-# The engine reads the APK's assets and versionName at runtime; the pristine
-# arm64 libs under workspace/apk/lib are build inputs only and stay behind.
+# The engine reads the APK's assets and versionName at runtime; pristine native
+# libs under workspace/apk/lib are build inputs only and stay behind.
 sb cp -r "$SRC/workspace/apk/assets" "$PREFIX/workspace/apk/assets"
 sb cp "$SRC/workspace/apk/AndroidManifest.xml" "$PREFIX/workspace/apk/"
 sb ln -sfn assets/android "$PREFIX/workspace/apk/android"
