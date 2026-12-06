@@ -20,6 +20,8 @@ display = "auto"
 # engine draws its own cursor and the OS pointer is hidden) or "mobile" (phone
 # touch UI, no keyboard, the OS pointer stays visible). PBX_PLATFORM overrides.
 platform = "desktop"
+# Disable Roblox's Alt+1 screenshot shortcut; 1 remains available for games.
+disable_capture_shortcut = true
 window_width = 1280
 window_height = 720
 window_title = "PenguinBlox"

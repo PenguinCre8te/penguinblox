@@ -403,6 +403,8 @@ int main(int argc, char **argv) {
              * the surface update so the renderer picks up the new size. */
             pbx_bootstrap_notify_surface(handle);
         }
+        if (display->set_pointer_lock)
+            display->set_pointer_lock(display, pbx_input_mouse_locked());
         pbx_input_auto_tap_tick((int)tick);
         pbx_browser_tick();
         {
@@ -443,10 +445,6 @@ int main(int argc, char **argv) {
                 if (!shot_seen) pbx_bootstrap_notify_surface(handle);
             }
             shot_seen = shot;
-            /* clean up transient captures created in the short window after a
-             * plain '1' press when PBX_BLOCK_CAPTURE is set */
-            extern void pbx_capture_cleanup_tick(void);
-            pbx_capture_cleanup_tick();
         }
         if ((++tick % 60) == 0) {
             clock_gettime(CLOCK_MONOTONIC, &t_now);

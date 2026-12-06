@@ -10,6 +10,7 @@ extern "C" {
 /* Resolve the engine's input natives on the dlopen'd libroblox handle and
  * install the window input sink. Safe to call with a NULL handle (no-op). */
 void pbx_input_attach(void *handle);
+int pbx_input_mouse_locked(void);
 
 /* Tell the input layer the current surface size in pixels; it is forwarded as
  * nativePassInput's trailing view-width/height arguments (which the engine's
@@ -42,10 +43,6 @@ void pbx_input_type(const char *text);
  * changes, so `./pbx shot` uses this to make a static screen produce a new
  * frame (the engine otherwise only swaps when something changes). */
 void pbx_input_nudge(void);
-
-/* Periodic maintenance: delete transient capture files produced within a
- * short window after a plain '1' press when PBX_BLOCK_CAPTURE is active. */
-void pbx_capture_cleanup_tick(void);
 
 #ifdef __cplusplus
 }

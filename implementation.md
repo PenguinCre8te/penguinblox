@@ -300,6 +300,23 @@ key prints what the engine will actually see:
 [input] key down=1 scancode=44 meta=0 repeat=0  engine: key=29 char='z'
 ```
 
+`[runtime] disable_capture_shortcut = true` (the default, including existing
+configs without the key) suppresses Roblox's Alt+1 capture shortcut while
+still forwarding 1 for gameplay. Set it to `false` to restore that shortcut;
+`PBX_DISABLE_CAPTURE_SHORTCUT=0` also overrides it. This only affects the
+keyboard shortcut, not captures initiated by game scripts or the capture UI.
+Focus loss releases held keys to avoid a stuck Alt. The former
+`PBX_BLOCK_CAPTURE` file-deletion workaround is removed; it could delete
+existing captures and did not prevent the capture action.
+
+For desktop first person and other centered mouse-lock modes, the loader queries
+the engine's `nativeGetMainWindowIsMouseLockedCenter` and locks the Wayland
+pointer while the window is focused. Relative motion continues past the window
+edge. This requires the compositor's `relative-pointer` and
+`pointer-constraints` protocols; otherwise input remains absolute. X11 uses a
+pointer grab and recenters while locked. Touch/mobile mode does not grab or
+hide the OS cursor.
+
 **Text boxes (the IME).** The Android engine does not read TextBox characters
 from key events. Focusing a box calls Java's
 `NativeGLJavaInterface.showKeyboard(id, multiline, utf8Text, NativeTextBoxInfo)`

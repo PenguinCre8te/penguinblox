@@ -620,6 +620,8 @@ def loader_env(boot_level: str) -> dict[str, str]:
     # Device profile: "desktop" (desktop UI) or "mobile" (touch UI). See
     # config/config.toml [runtime] platform.
     env.setdefault("PBX_PLATFORM", cfg["runtime"].get("platform", "desktop"))
+    env.setdefault("PBX_DISABLE_CAPTURE_SHORTCUT", "1" if cfg["runtime"].get(
+        "disable_capture_shortcut", True) else "0")
     env["PBX_ROBLOX_VERSION"] = roblox_version()
     # `./pbx login` stores who the cookie belongs to; report that identity to
     # the engine (the Java layer normally gets it from the session). An explicit

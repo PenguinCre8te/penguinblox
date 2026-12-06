@@ -70,6 +70,10 @@ pbx_proto(${WP_DIR}/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml
 pbx_proto(${WP_DIR}/stable/viewporter/viewporter.xml viewporter)
 pbx_proto(${WP_DIR}/staging/fractional-scale/fractional-scale-v1.xml
           fractional-scale-v1)
+pbx_proto(${WP_DIR}/unstable/relative-pointer/relative-pointer-unstable-v1.xml
+          relative-pointer-unstable-v1)
+pbx_proto(${WP_DIR}/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml
+          pointer-constraints-unstable-v1)
 
 # ---- shims (each must carry the right SONAME) ----
 function(pbx_shim name)

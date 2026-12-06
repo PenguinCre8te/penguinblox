@@ -46,8 +46,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
-#include <dirent.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -64,6 +62,7 @@ static struct {
     fn_mouse_button mouse_button;
     fn_mouse_wheel mouse_wheel;
     fn_pass_key pass_key;
+    jboolean (*mouse_locked)(JNIEnv *, jclass);
     int mode;       /* 0 = touch, 1 = mouse, 2 = both */
     int keys_on;
     int trace;
@@ -119,8 +118,9 @@ static struct {
     unsigned long *swap;   /* eglwrap's swap counter, for timing diagnostics */
 } g = { .wheel_sign = -1.0f, .wheel_scale = 1.0f / 3.0f };
 
-/* short-window timestamp to allow cleanup of transient capture files */
-static double g_capture_block_until = 0.0;
+static int disable_capture_shortcut = 1;
+static int held_keys[128];
+static int suppressed_alt;
 
 /* ---- keyboard: the engine wants the *scancode*, not the Android keycode ---- *
  *
@@ -221,25 +221,6 @@ static void do_key(int down, int key, int meta, int repeat) {
         return;
     }
 
-    /* Optional: when PBX_BLOCK_CAPTURE=1, note the time of a plain '1' press
-     * (scancode 2) so a short window afterward can be used to remove any
-     * transient capture files the engine writes. We still forward the key to
-     * the engine so typing/game controls work; the cleanup routine deletes the
-     * produced PNGs. This avoids losing typed characters while preventing
-     * accidental captures. */
-    if (!pbx_textinput_active()) {
-        const char *blk = getenv("PBX_BLOCK_CAPTURE");
-        if (blk && blk[0] != '\0') {
-            if (key == 2 && down) { /* evdev scancode for '1' on our mapping */
-                struct timespec tv;
-                clock_gettime(CLOCK_MONOTONIC, &tv);
-                double now = (double)tv.tv_sec + (double)tv.tv_nsec / 1e9;
-                /* keep a short cleanup window (600 ms) */
-                g_capture_block_until = now + 0.6;
-                if (g.trace) fprintf(stderr, "[input] noted plain '1' at %.3f -> block until %.3f\n", now, g_capture_block_until);
-            }
-        }
-    }
     /* `key` is the Linux scancode; the engine's table wants exactly that (see
      * the comment above) — forwarding it unchanged is the whole translation. */
     if (g.trace) {
@@ -263,42 +244,6 @@ static void do_key(int down, int key, int meta, int repeat) {
         fprintf(stderr, "\n");
     }
     g.pass_key(pbx_jni_env(), g.gl_cls, down, key, meta, repeat);
-}
-
-/* Delete transient capture files created by the engine within the recent
- * cleanup window after a plain '1' press. Called from the main loop once per
- * iteration. */
-void pbx_capture_cleanup_tick(void) {
-    if (g_capture_block_until <= 0) return;
-    struct timespec tv;
-    clock_gettime(CLOCK_MONOTONIC, &tv);
-    double now = (double)tv.tv_sec + (double)tv.tv_nsec / 1e9;
-    if (now < g_capture_block_until) {
-        const char *files = getenv("PBX_FILES_DIR");
-        if (!files || !*files) return;
-        char path[4096];
-        snprintf(path, sizeof path, "%s/appData/tmp-capture-storage", files);
-        DIR *d = opendir(path);
-        if (!d) return;
-        struct dirent *ent;
-        while ((ent = readdir(d))) {
-            if (ent->d_type != DT_REG) continue;
-            char fn[4600];
-            snprintf(fn, sizeof fn, "%s/%s", path, ent->d_name);
-            struct stat st;
-            if (stat(fn, &st) != 0) continue;
-            double m = (double)st.st_mtime;
-            if (m >= now - 2.0) {
-                if (unlink(fn) == 0) {
-                    if (g.trace) fprintf(stderr, "[input] removed transient capture %s\n", fn);
-                }
-            }
-        }
-        closedir(d);
-    } else {
-        /* window expired */
-        g_capture_block_until = 0;
-    }
 }
 
 static void engine_sink(const PbxInputEvent *ev, void *user) {
@@ -349,11 +294,35 @@ static void engine_sink(const PbxInputEvent *ev, void *user) {
         break;
 
     case PBX_EV_KEY:
+        if (ev->key < 128) held_keys[ev->key] = ev->pressed;
+        /* Roblox's capture shortcut is Alt+1. Release Alt temporarily, not
+         * the '1' event, so the key remains usable for gameplay. */
+        if (disable_capture_shortcut && ev->key == 2 && !pbx_textinput_active()) {
+            if (ev->pressed && !suppressed_alt) {
+                suppressed_alt = 1;
+                do_key(0, 56, 0, 0);
+                do_key(0, 100, 0, 0);
+            }
+            do_key(ev->pressed, (int)ev->key, 0, ev->repeat);
+            if (!ev->pressed && suppressed_alt) {
+                suppressed_alt = 0;
+                if (held_keys[56]) do_key(1, 56, 0, 0);
+                if (held_keys[100]) do_key(1, 100, 0, 0);
+            }
+            break;
+        }
         do_key(ev->pressed, (int)ev->key, 0, ev->repeat);
         break;
 
     case PBX_EV_FOCUS:
         if (g.trace) fprintf(stderr, "[input] focus %d\n", ev->pressed);
+        if (!ev->pressed) {
+            for (int k = 0; k < 128; k++) {
+                if (held_keys[k]) do_key(0, k, 0, 0);
+                held_keys[k] = 0;
+            }
+            suppressed_alt = 0;
+        }
         break;
 
     default:
@@ -384,6 +353,8 @@ void pbx_input_attach(void *handle) {
         g.keys_on = k && *k ? (atoi(k) != 0) : pbx_desktop_profile();
     }
     g.trace = getenv("PBX_TRACE_INPUT") != NULL;
+    const char *disable_capture = getenv("PBX_DISABLE_CAPTURE_SHORTCUT");
+    disable_capture_shortcut = !disable_capture || strcmp(disable_capture, "0") != 0;
 
     /* The Java client rewrites MotionEvent actions into the engine's own input
      * states before it calls the natives (Lmk/e;->onTouch: 0 when an entry is
@@ -510,6 +481,8 @@ void pbx_input_attach(void *handle) {
         "Java_com_roblox_engine_jni_NativeInputInterface_nativePassMouseWheel");
     g.pass_key = (fn_pass_key)sym(handle,
         "Java_com_roblox_engine_jni_NativeGLInterface_nativePassKeyEvent");
+    g.mouse_locked = (jboolean (*)(JNIEnv *, jclass))sym(handle,
+        "Java_com_roblox_engine_jni_NativeInputInterface_nativeGetMainWindowIsMouseLockedCenter");
 
     g.active = (g.pass_input || g.mouse_move || g.mouse_button || g.pass_key) ? 1 : 0;
     pbx_input_set_sink(engine_sink, NULL);
@@ -518,6 +491,11 @@ void pbx_input_attach(void *handle) {
                     "mouseButton=%p key=%p\n",
             mode, g.keys_on, g.ntaps, g.scale, (void *)g.pass_input, (void *)g.mouse_move,
             (void *)g.mouse_button, (void *)g.pass_key);
+}
+
+int pbx_input_mouse_locked(void) {
+    return pbx_desktop_profile() && g.mouse_locked &&
+           g.mouse_locked(pbx_jni_env(), g.input_cls);
 }
 
 void pbx_input_set_viewport(int w, int h) {

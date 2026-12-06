@@ -16,6 +16,8 @@
 #include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "viewporter-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
+#include "relative-pointer-unstable-v1-client-protocol.h"
+#include "pointer-constraints-unstable-v1-client-protocol.h"
 #include <math.h>
 
 typedef struct {
@@ -29,6 +31,12 @@ typedef struct {
     struct wp_fractional_scale_manager_v1 *frac_mgr;
     struct wl_seat *seat;
     struct wl_pointer *pointer;
+    struct zwp_relative_pointer_manager_v1 *relative_mgr;
+    struct zwp_pointer_constraints_v1 *constraints;
+    struct zwp_relative_pointer_v1 *relative;
+    struct zwp_locked_pointer_v1 *locked;
+    int lock_active;
+    int keyboard_focused;
     struct wl_keyboard *keyboard;
     struct wl_touch *touch;
     struct wl_surface *surface;
@@ -94,6 +102,49 @@ static void trace_ev(const char *what, float x, float y, float dx, float dy,
 #define PBX_BTN_RIGHT 0x111u
 #define PBX_BTN_MIDDLE 0x112u
 
+static void end_pointer_lock(WlPriv *p) {
+    if (p->relative) zwp_relative_pointer_v1_destroy(p->relative);
+    if (p->locked) zwp_locked_pointer_v1_destroy(p->locked);
+    p->relative = NULL;
+    p->locked = NULL;
+    p->lock_active = 0;
+}
+
+static void relative_motion(void *data, struct zwp_relative_pointer_v1 *rel,
+                            uint32_t hi, uint32_t lo, wl_fixed_t dx, wl_fixed_t dy,
+                            wl_fixed_t raw_dx, wl_fixed_t raw_dy) {
+    (void)rel; (void)hi; (void)lo; (void)raw_dx; (void)raw_dy;
+    WlPriv *p = data;
+    if (!p->lock_active) return;
+    float x = (float)wl_fixed_to_double(dx) * p->in_scale;
+    float y = (float)wl_fixed_to_double(dy) * p->in_scale;
+    trace_ev("pointer.relative", p->px, p->py, x, y, 0, 0);
+    pbx_input_emit(&(PbxInputEvent){.kind = PBX_EV_POINTER_MOTION,
+                                    .x = p->px, .y = p->py, .dx = x, .dy = y});
+}
+
+static const struct zwp_relative_pointer_v1_listener relative_listener = {
+    .relative_motion = relative_motion,
+};
+
+static void pointer_locked(void *data, struct zwp_locked_pointer_v1 *lock) {
+    (void)lock;
+    WlPriv *p = data;
+    p->lock_active = 1;
+    if (g_trace_input) fprintf(stderr, "[input] pointer locked\n");
+}
+
+static void pointer_unlocked(void *data, struct zwp_locked_pointer_v1 *lock) {
+    (void)lock;
+    WlPriv *p = data;
+    p->lock_active = 0;
+    if (g_trace_input) fprintf(stderr, "[input] pointer unlocked\n");
+}
+
+static const struct zwp_locked_pointer_v1_listener locked_listener = {
+    .locked = pointer_locked, .unlocked = pointer_unlocked,
+};
+
 static void pointer_enter(void *data, struct wl_pointer *ptr, uint32_t serial,
                           struct wl_surface *surf, wl_fixed_t sx, wl_fixed_t sy) {
     (void)ptr; (void)serial;
@@ -124,6 +175,7 @@ static void pointer_motion(void *data, struct wl_pointer *ptr, uint32_t time,
                            wl_fixed_t sx, wl_fixed_t sy) {
     (void)ptr; (void)time;
     WlPriv *p = data;
+    if (p->lock_active) return;
     float nx = (float)wl_fixed_to_double(sx) * p->in_scale;
     float ny = (float)wl_fixed_to_double(sy) * p->in_scale;
     float dx = nx - p->px, dy = ny - p->py;
@@ -262,6 +314,7 @@ static void keyboard_enter(void *data, struct wl_keyboard *kb, uint32_t serial,
     (void)kb; (void)serial; (void)keys;
     WlPriv *p = data;
     if (surf != p->surface) return;
+    p->keyboard_focused = 1;
     trace_ev("kb.enter", 0, 0, 0, 0, 0, 0);
     pbx_input_emit(&(PbxInputEvent){.kind = PBX_EV_FOCUS, .pressed = 1});
 }
@@ -271,6 +324,8 @@ static void keyboard_leave(void *data, struct wl_keyboard *kb, uint32_t serial,
     (void)kb; (void)serial;
     WlPriv *p = data;
     if (surf != p->surface) return;
+    p->keyboard_focused = 0;
+    end_pointer_lock(p);
     trace_ev("kb.leave", 0, 0, 0, 0, 0, 0);
     pbx_input_emit(&(PbxInputEvent){.kind = PBX_EV_FOCUS, .pressed = 0});
 }
@@ -316,6 +371,7 @@ static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps) {
         p->pointer = wl_seat_get_pointer(seat);
         wl_pointer_add_listener(p->pointer, &pointer_listener, p);
     } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && p->pointer) {
+        end_pointer_lock(p);
         wl_pointer_release(p->pointer);
         p->pointer = NULL;
     }
@@ -454,6 +510,10 @@ static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
     } else if (strcmp(iface, wp_fractional_scale_manager_v1_interface.name) == 0 && !p->frac_mgr) {
         p->frac_mgr = wl_registry_bind(reg, name, &wp_fractional_scale_manager_v1_interface,
                                        bind_version(version, &wp_fractional_scale_manager_v1_interface));
+    } else if (strcmp(iface, zwp_relative_pointer_manager_v1_interface.name) == 0 && !p->relative_mgr) {
+        p->relative_mgr = wl_registry_bind(reg, name, &zwp_relative_pointer_manager_v1_interface, 1);
+    } else if (strcmp(iface, zwp_pointer_constraints_v1_interface.name) == 0 && !p->constraints) {
+        p->constraints = wl_registry_bind(reg, name, &zwp_pointer_constraints_v1_interface, 1);
     }
 }
 
@@ -762,9 +822,26 @@ static void wl_resize_egl(PbxWindowBackend *self, int w, int h) {
     }
 }
 
+static void wl_set_pointer_lock(PbxWindowBackend *self, int locked) {
+    WlPriv *p = self->priv;
+    if (!p) return;
+    if (!locked || !p->keyboard_focused) {
+        if (p->locked) end_pointer_lock(p);
+        return;
+    }
+    if (p->locked || !p->pointer || !p->surface || !p->constraints || !p->relative_mgr) return;
+    p->relative = zwp_relative_pointer_manager_v1_get_relative_pointer(p->relative_mgr, p->pointer);
+    zwp_relative_pointer_v1_add_listener(p->relative, &relative_listener, p);
+    p->locked = zwp_pointer_constraints_v1_lock_pointer(
+        p->constraints, p->surface, p->pointer, NULL,
+        ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT);
+    zwp_locked_pointer_v1_add_listener(p->locked, &locked_listener, p);
+}
+
 static void wl_close(PbxWindowBackend *self) {
     WlPriv *p = self->priv;
     if (!p) return;
+    end_pointer_lock(p);
     if (p->egl_win) wl_egl_window_destroy(p->egl_win);
     if (p->frac) wp_fractional_scale_v1_destroy(p->frac);
     if (p->viewport) wp_viewport_destroy(p->viewport);
@@ -776,6 +853,8 @@ static void wl_close(PbxWindowBackend *self) {
     if (p->keyboard) wl_keyboard_release(p->keyboard);
     if (p->touch) wl_touch_release(p->touch);
     if (p->seat) wl_seat_release(p->seat);
+    if (p->relative_mgr) zwp_relative_pointer_manager_v1_destroy(p->relative_mgr);
+    if (p->constraints) zwp_pointer_constraints_v1_destroy(p->constraints);
     if (p->frac_mgr) wp_fractional_scale_manager_v1_destroy(p->frac_mgr);
     if (p->viewporter) wp_viewporter_destroy(p->viewporter);
     if (p->deco_mgr) zxdg_decoration_manager_v1_destroy(p->deco_mgr);
@@ -792,6 +871,7 @@ static PbxWindowBackend g_wayland = {
     .open = wl_open,
     .wait_mapped = wl_wait_mapped,
     .dispatch = wl_dispatch,
+    .set_pointer_lock = wl_set_pointer_lock,
     .resize_egl = wl_resize_egl,
     .close = wl_close,
 };

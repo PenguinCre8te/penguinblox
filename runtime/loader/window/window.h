@@ -64,6 +64,7 @@ typedef struct PbxWindowBackend {
     int (*wait_mapped)(struct PbxWindowBackend *self, int timeout_ms);
     /* dispatch events; returns 1 when width/height changed (self updated) */
     int (*dispatch)(struct PbxWindowBackend *self, int timeout_ms);
+    void (*set_pointer_lock)(struct PbxWindowBackend *self, int locked);
     void (*resize_egl)(struct PbxWindowBackend *self, int w, int h);
     void (*close)(struct PbxWindowBackend *self);
 } PbxWindowBackend;

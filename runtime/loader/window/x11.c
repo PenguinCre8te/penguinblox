@@ -25,6 +25,8 @@ typedef struct {
     float px, py;
     int pressed;
     int trace;
+    int camera_grab;
+    int keyboard_focused;
     Cursor blank_cursor;   /* hidden-pointer cursor, if PBX_HIDE_OS_CURSOR */
 } X11Priv;
 
@@ -217,6 +219,17 @@ static int x11_dispatch(PbxWindowBackend *self, int timeout_ms) {
             break;
 
         case MotionNotify: {
+            if (p->camera_grab) {
+                int cx = self->width / 2, cy = self->height / 2;
+                float dx = (ev.xmotion.x - cx) * p->in_scale;
+                float dy = (ev.xmotion.y - cy) * p->in_scale;
+                if (dx || dy) {
+                    emit(PBX_EV_POINTER_MOTION, p->px, p->py, dx, dy, 0, p->pressed, 0);
+                    XWarpPointer(p->dpy, None, p->win, 0, 0, 0, 0, cx, cy);
+                    XFlush(p->dpy);
+                }
+                break;
+            }
             float nx = (float)ev.xmotion.x * p->in_scale;
             float ny = (float)ev.xmotion.y * p->in_scale;
             float dx = nx - p->px, dy = ny - p->py;
@@ -232,8 +245,10 @@ static int x11_dispatch(PbxWindowBackend *self, int timeout_ms) {
         case ButtonRelease: {
             int down = (ev.type == ButtonPress);
             unsigned b = ev.xbutton.button;
-            p->px = (float)ev.xbutton.x * p->in_scale;
-            p->py = (float)ev.xbutton.y * p->in_scale;
+            if (!p->camera_grab) {
+                p->px = (float)ev.xbutton.x * p->in_scale;
+                p->py = (float)ev.xbutton.y * p->in_scale;
+            }
             if (b == 4 || b == 5 || b == 6 || b == 7) {
                 /* wheel: X reports it as button 4/5 (vertical) or 6/7 (horizontal) */
                 float dx = (b == 6) ? -1.f : (b == 7) ? 1.f : 0.f;
@@ -265,6 +280,11 @@ static int x11_dispatch(PbxWindowBackend *self, int timeout_ms) {
 
         case FocusIn:
         case FocusOut:
+            p->keyboard_focused = ev.type == FocusIn;
+            if (ev.type == FocusOut && p->camera_grab) {
+                p->camera_grab = 0;
+                XUngrabPointer(p->dpy, CurrentTime);
+            }
             emit(PBX_EV_FOCUS, p->px, p->py, 0, 0, 0, ev.type == FocusIn, 0);
             break;
 
@@ -289,6 +309,28 @@ static void x11_resize_egl(PbxWindowBackend *self, int w, int h) {
     }
 }
 
+static void x11_set_pointer_lock(PbxWindowBackend *self, int locked) {
+    X11Priv *p = self->priv;
+    if (!p) return;
+    if ((!locked || !p->keyboard_focused) && p->camera_grab) {
+        p->camera_grab = 0;
+        XWarpPointer(p->dpy, None, p->win, 0, 0, 0, 0,
+                     (int)(p->px / p->in_scale), (int)(p->py / p->in_scale));
+        XUngrabPointer(p->dpy, CurrentTime);
+        XFlush(p->dpy);
+    } else if (locked && p->keyboard_focused && !p->camera_grab) {
+        int r = XGrabPointer(p->dpy, p->win, False,
+            PointerMotionMask | ButtonPressMask | ButtonReleaseMask,
+            GrabModeAsync, GrabModeAsync, p->win, None, CurrentTime);
+        if (r == GrabSuccess) {
+            p->camera_grab = 1;
+            XWarpPointer(p->dpy, None, p->win, 0, 0, 0, 0,
+                         self->width / 2, self->height / 2);
+            XFlush(p->dpy);
+        }
+    }
+}
+
 static void x11_close(PbxWindowBackend *self) {
     X11Priv *p = self->priv;
     if (!p) return;
@@ -306,6 +348,7 @@ static PbxWindowBackend g_x11 = {
     .open = x11_open,
     .wait_mapped = x11_wait_mapped,
     .dispatch = x11_dispatch,
+    .set_pointer_lock = x11_set_pointer_lock,
     .resize_egl = x11_resize_egl,
     .close = x11_close,
 };
