@@ -137,6 +137,7 @@ target_link_options(OpenMAXAL PRIVATE "LINKER:-soname,libOpenMAXAL.so")
 add_executable(penguinblox-loader
   loader/main.c
   loader/bionic_compat.c
+  loader/gl_shader_compat.c
   loader/signal_compat.c
   loader/jni/fake_jvm.c
   loader/jni/stubs.c

@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "anw_contract.h"
 #include "overlay_contract.h"
@@ -203,6 +204,15 @@ EGLSurface eglCreateWindowSurface(EGLDisplay dpy, EGLConfig cfg,
     }
     EGLSurface s = p_eglCreateWindowSurface(dpy, cfg, real, attribs);
     fprintf(stderr, "[EGL] eglCreateWindowSurface -> %p\n", (void *)s);
+    const char *profile = getenv("PBX_PROFILE_EGL");
+    if (profile && *profile && strcmp(profile, "0") && p_eglGetConfigAttrib) {
+        EGLint depth = -1, stencil = -1, samples = -1;
+        p_eglGetConfigAttrib(dpy, cfg, 0x3025 /* EGL_DEPTH_SIZE */, &depth);
+        p_eglGetConfigAttrib(dpy, cfg, 0x3026 /* EGL_STENCIL_SIZE */, &stencil);
+        p_eglGetConfigAttrib(dpy, cfg, 0x3031 /* EGL_SAMPLES */, &samples);
+        fprintf(stderr, "[profile] window EGL config: depth=%d stencil=%d samples=%d (not offscreen FBOs)\n",
+                depth, stencil, samples);
+    }
     return s;
 }
 
@@ -798,12 +808,46 @@ static void draw_overlay(EGLDisplay dpy, EGLSurface surf) {
     ov_end();
 }
 
+static double profile_now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1000000.0;
+}
+
 EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
+    static int profile = -1;
+    static double prev, gap_sum, gap_max, swap_sum, swap_max;
+    static unsigned count, slow_33, slow_50;
+    if (profile < 0) {
+        const char *v = getenv("PBX_PROFILE_EGL");
+        profile = v && *v && strcmp(v, "0");
+    }
+    double start = profile ? profile_now_ms() : 0;
     unsigned long n = ++pbx_egl_swap_count;
     draw_overlay(dpy, surf);
     maybe_dump_frame(dpy, surf);
     trace_gl_summary();
     EGLBoolean r = p_eglSwapBuffers ? p_eglSwapBuffers(dpy, surf) : 0;
+    if (profile) {
+        double end = profile_now_ms(), wait = end - start;
+        if (prev > 0) {
+            double gap = start - prev;
+            gap_sum += gap;
+            if (gap > gap_max) gap_max = gap;
+            slow_33 += gap > 33.333;
+            slow_50 += gap > 50.0;
+            swap_sum += wait;
+            if (wait > swap_max) swap_max = wait;
+            if (++count == 120) {
+                fprintf(stderr, "[profile] 120 swaps: interval avg=%.2f max=%.2f ms >33ms=%u >50ms=%u; swap-call avg=%.2f max=%.2f ms\n",
+                        gap_sum / count, gap_max, slow_33, slow_50,
+                        swap_sum / count, swap_max);
+                count = slow_33 = slow_50 = 0;
+                gap_sum = gap_max = swap_sum = swap_max = 0;
+            }
+        }
+        prev = start;
+    }
     /* Render-health line: first swap, then one per ~10s (60 fps assumption is
      * ~23s here; keep the line rare). Full per-swap logging: PBX_TRACE_EGL=1. */
     if (n == 1 || (n % 600) == 0 || pbx_trace_egl())
@@ -812,7 +856,9 @@ EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
 }
 
 EGLBoolean eglSwapInterval(EGLDisplay dpy, EGLint interval) {
-    if (pbx_trace_egl()) fprintf(stderr, "[EGL] eglSwapInterval(%d)\n", interval);
+    const char *profile = getenv("PBX_PROFILE_EGL");
+    if (pbx_trace_egl() || (profile && *profile && strcmp(profile, "0")))
+        fprintf(stderr, "[EGL] eglSwapInterval(%d)\n", interval);
     return p_eglSwapInterval ? p_eglSwapInterval(dpy, interval) : 0;
 }
 

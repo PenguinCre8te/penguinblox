@@ -1006,6 +1006,74 @@ The offsets are per engine build; re-run the tool after changing
 
 ## Known limitations
 
+### Diagnosing graphics depth and loading hitches
+
+`PBX_PROFILE_EGL=1 ./pbx run` prints the selected **window** EGL config's
+depth/stencil/sample sizes, the requested swap interval, and a summary every
+120 swaps: intervals between swap starts and time spent inside each swap call.
+The interval includes CPU work, driver waits and presentation pacing; swap-call
+time is CPU wall time, not a GPU timer. An idle app can legitimately stop
+swapping. Do not use `./pbx shot`, `PBX_DUMP_AT`, `PBX_TRACE_GL`, or overlay
+pixel probes while measuring: readbacks or verbose logs can introduce stalls.
+
+Compare the same route twice (cold and warm caches) without deleting any user
+data. Sustained long intervals indicate low frame rate; occasional >50 ms
+intervals amid ~16.7 ms frames indicate hitching. Long swap calls are consistent
+with vsync/backpressure but do not prove GPU saturation. Short swaps with long
+intervals suggest work before presentation; correlate with CPU samples, engine
+logs, network/storage activity, and GPU counters. For example:
+
+```sh
+PBX_PROFILE_EGL=1 ./pbx run 2> /tmp/opencode/gfx-profile.log
+grep '\[profile\]\|eglSwapInterval' /tmp/opencode/gfx-profile.log
+perf stat -p "$(pgrep -x Main | head -1)" -- sleep 20
+```
+
+The `perf` command may require kernel permission. Capture the same problematic
+scene in RenderDoc (GLES support depends on its build): inspect the draw's
+actual depth attachment and format, depth compare/write and range, clip-control
+state, projection/vertex output, and polygon-offset enable/factor/units. The
+window EGL depth size is **not** necessarily the depth attachment of an
+offscreen scene framebuffer. Inspect the event/API timeline for `glReadPixels`,
+fences, `glFinish`, shader compile/link and texture uploads, and compare with
+the engine log's shader cache and errors. Trace tools can themselves perturb
+timings; don't infer dma-buf zero-copy or GPU execution time from swap timings.
+
+On the observed Adreno X1-45/Freedreno run, Vulkan instance creation failed and
+the engine used GLES 3.2; it reported `MinusOneToOneDepth 1`, support for
+Depth16/24/float, `eglSwapInterval(1)`, and a missing/truncated shader program
+cache. It also logged many shader compilation failures (numeric operand type
+errors) and missing variants. These observations warrant investigation but do
+not establish the actual scene depth format, depth-bias behavior, or hitch
+cause. GL calls obtained via `eglGetProcAddress` are forwarded by Mesa unless
+explicitly listed in `trace_gl_lookup`; no Vulkan depth-bias shim is active.
+An instrumented draw saw a 32-bit depth attachment and enabled polygon offset
+in a game framebuffer; this does not identify every draw in a problematic scene.
+The loader intercepts direct `glShaderSource` calls and repairs the exact
+generated unsigned index suffix `u) * 1 + 0]` to `u) * 1u + 0u]`. This fixes
+GLES type errors observed in Grass and SmoothCluster shaders without modifying
+the engine. Set `PBX_FIX_SHADER_INDICES=0` to disable the workaround. In one
+25-second place 11765852158 run, shader creation/link failures dropped to zero;
+some missing-variant warnings remain. Visual depth artifacts require in-game
+verification, not just successful compilation.
+In one walk-around profile, the window config reported depth/stencil 0/0;
+the scene attachment is still unknown. Later 120-swap windows averaged
+18–23 ms, with occasional 47–438 ms gaps and typically sub-2 ms average swap
+calls. Loading windows were much slower. This indicates uneven frame delivery,
+but the swap probe alone cannot attribute the work to CPU, GPU or streaming.
+
+The capture `microprofile-20261215-195206.x.html` contained two 533–553 ms
+frames one second apart: `TimerTickerJob` → `TS::JobStep` on a worker, while
+other workers were mostly sleeping. That scope does not by itself identify the
+underlying operation. A separate `perf record` join profile revealed a concrete
+loader bottleneck: the `pthread_getspecific` diagnostic wrapper called `getenv`
+on every TLS lookup even with tracing disabled; `getenv` and `strncmp` on one
+worker accounted for roughly 47% of sampled cycles. The debug setting is now
+read once at startup. In a subsequent unattended 40-second join, after loading,
+120-swap windows averaged roughly 16.7 ms with no >50 ms gaps; this does not
+yet prove the original walk-around stutter is gone. `PBX_DEBUG_TLS` still enables
+logging when set before launch.
+
 * **The engine's own matchmaking does not complete.** A join that names no
   server (`joinRequestType 2`) enters the game stage but never issues its join
   request and ends on the app's "Unknown Status" dialog. Every UI and CLI entry
@@ -1043,7 +1111,8 @@ The offsets are per engine build; re-run the tool after changing
   `LocalStorageManager is not available` (the Java-side app-storage protocol
   handler is not implemented; the browser tracker id that would live there is
   injected as a cookie instead, see *Logging in*), some
-  `Default*VS/… shader is not available` warnings from the GLES/GL path, a
+  `Default*VS/… shader is not available` warnings from the GLES/GL path (see
+  *Diagnosing graphics depth and loading hitches*), a
   `rbxthumb://…&id=0` thumbnail failure, and the wrap-deformer mesh fetch.
   Vulkan is not activated (`Mode 6 failed: Android version is too old`); the
   engine falls back to GLES3, which renders correctly.

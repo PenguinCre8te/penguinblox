@@ -94,8 +94,8 @@ size_t pbx_fread(void *p, size_t size, size_t n, FILE *f) {
 
 int pbx_fprintf(FILE *f, const char *fmt, ...) PBX_EXPORT("fprintf");
 int pbx_fprintf(FILE *f, const char *fmt, ...) {
-    static int (*real)(FILE *, const char *, ...);
-    if (!real) real = dlsym(RTLD_NEXT, "fprintf");
+    static int (*real)(FILE *, const char *, va_list);
+    if (!real) real = dlsym(RTLD_NEXT, "vfprintf");
     va_list ap;
     va_start(ap, fmt);
     int r = real ? real(pbx_xlate(f), fmt, ap) : -1;
@@ -112,8 +112,8 @@ int pbx_vfprintf(FILE *f, const char *fmt, va_list ap) {
 
 int pbx_fscanf(FILE *f, const char *fmt, ...) PBX_EXPORT("fscanf");
 int pbx_fscanf(FILE *f, const char *fmt, ...) {
-    static int (*real)(FILE *, const char *, ...);
-    if (!real) real = dlsym(RTLD_NEXT, "fscanf");
+    static int (*real)(FILE *, const char *, va_list);
+    if (!real) real = dlsym(RTLD_NEXT, "vfscanf");
     va_list ap;
     va_start(ap, fmt);
     int r = real ? real(pbx_xlate(f), fmt, ap) : -1;
@@ -428,11 +428,17 @@ static void pbx_walk_fp(void) {
 }
 
 /* --- pthread TLS interposer: trace allocator key state (PBX_DEBUG_TLS=1) --- */
+static int pbx_trace_tls;
+
+__attribute__((constructor)) static void pbx_init_tls_trace(void) {
+    pbx_trace_tls = getenv("PBX_DEBUG_TLS") != NULL;
+}
+
 void *pthread_getspecific(pthread_key_t key) {
     static void *(*real_pgs)(pthread_key_t);
     if (!real_pgs) real_pgs = dlsym(RTLD_NEXT, "pthread_getspecific");
     void *v = real_pgs(key);
-    if (getenv("PBX_DEBUG_TLS")) {
+    if (pbx_trace_tls) {
         void *lr = __builtin_extract_return_addr(__builtin_return_address(0));
         fprintf(stderr, "[tls] pthread_getspecific(%u) = %p  (lr=%p)\n",
                 (unsigned)key, v, lr);
@@ -443,7 +449,7 @@ int pthread_setspecific(pthread_key_t key, const void *value) {
     static int (*real_pss)(pthread_key_t, const void *);
     if (!real_pss) real_pss = dlsym(RTLD_NEXT, "pthread_setspecific");
     int r = real_pss(key, value);
-    if (getenv("PBX_DEBUG_TLS"))
+    if (pbx_trace_tls)
         fprintf(stderr, "[tls] pthread_setspecific(%u, %p) = %d\n", (unsigned)key, value, r);
     return r;
 }
@@ -451,7 +457,7 @@ int pthread_key_create(pthread_key_t *key, void (*destructor)(void *)) {
     static int (*real_pkc)(pthread_key_t *, void (*)(void *));
     if (!real_pkc) real_pkc = dlsym(RTLD_NEXT, "pthread_key_create");
     int r = real_pkc(key, destructor);
-    if (getenv("PBX_DEBUG_TLS") && r == 0)
+    if (pbx_trace_tls && r == 0)
         fprintf(stderr, "[tls] pthread_key_create -> %u\n", (unsigned)*key);
     return r;
 }
