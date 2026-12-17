@@ -16,10 +16,17 @@ plays game audio through PulseAudio.
 
 ## Requirements
 
-* x86_64 or aarch64 Linux with glibc (developed on Ubuntu 25.04, Mesa 25.2, KDE/Wayland)
-* `cmake`, a C compiler, `python3`
+* x86_64 or aarch64 Linux with glibc (developed on Ubuntu 25.04, Mesa 25.2, KDE/Wayland;
+  also verified on x86_64 Ubuntu 24.04, see below)
+* `git`, `cmake`, a C compiler, `pkg-config`, `python3`
+* a JDK — CMake requires `jni.h` under `/usr/lib/jvm`
+  (`default-jdk-headless` on Debian/Ubuntu)
 * `libwayland-dev`, `wayland-protocols`, `libx11-dev`, `libfreetype-dev`,
   `libpulse-dev`
+* optional, for the embedded browser: `libgtk-4-dev`,
+  `libwebkitgtk-6.0-dev`, `libsoup-3.0-dev` (without them the client falls
+  back to `xdg-open`)
+* optional, for `./pbx shot`: ImageMagick (`convert`)
 * an EGL/GLES driver (Mesa is fine)
 * Wayland (preferred) or X11 (`libX11` + Xwayland or a real X server)
 
@@ -65,3 +72,51 @@ make                 # fetch -> extract -> patch -> build -> compat check
 The desktop UI profile is the default; touch/mobile is a config switch.
 Architecture, bring-up sequence, configuration, reverse-engineering notes and
 troubleshooting live in [implementation.md](implementation.md).
+
+`./pbx status` shows which pipeline artefacts exist (APK cached/extracted/
+patched, compat dir, loader, compat report) and whether a session is stored.
+`./pbx all` runs fetch → extract → patch → build → compat → check in order,
+and `./pbx probe` dlopens the engine and runs `JNI_OnLoad` without opening a
+window, which is a quick smoke test before `./pbx run`.
+
+## Verified on x86_64
+
+Verified 2026-12-17 on x86_64 Ubuntu 24.04 (GCC 13.3, Mesa llvmpipe, no GPU)
+with the Roblox APK **2.742.1059-3222**:
+
+* `./pbx build` succeeds, `./pbx check` passes (1,047 undefined symbols,
+  0 unresolved), and `./pbx probe` passes.
+* `./pbx run` boots to the signed-out Roblox landing page (Create Account /
+  Sign In). Logging in still needs `./pbx login` with your own session.
+
+One x86_64-specific detail: Bionic exports `__stack_chk_guard` and the
+x86_64 engine references it directly, but x86_64 glibc does not export it
+(aarch64 glibc does). The loader provides it from
+`runtime/loader/bionic_compat.c`, randomised at startup like Bionic.
+
+## Running headless
+
+`./pbx run` needs a display; with neither Wayland nor X11 available it exits
+with an error instead of opening a window. On a headless machine, run it
+under Xvfb with software rendering:
+
+```sh
+LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1280x720x24" ./pbx run
+```
+
+This boots and renders through Mesa's llvmpipe (OpenGL ES 3.2), but expect it
+to be slow in-game without a GPU.
+
+## If APK fetching is blocked
+
+`./pbx fetch` tries, in order: a local APK in the repository root matching
+`com.roblox.client_*`, the configured APKMirror download URL, an APKMirror
+scrape, then `$PBX_APK_URL`. Some networks get a Cloudflare 403 from
+APKMirror, in which case fetch fails even though the URL is correct.
+
+Workaround: download the APK yourself, verify it is genuinely signed by
+Roblox Corporation (for example with `apksigner verify --print-certs`) and
+that its published hashes match, then place it in the repository root as
+`com.roblox.client_<version>_x86_64.apk` (matching your configured ABI) and
+run `./pbx fetch` again — it will adopt the local file. The APK is only ever
+read, never modified.
