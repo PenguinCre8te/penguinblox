@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/syscall.h>
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -29,6 +30,21 @@
 
 /* --- errno accessor (bionic exposes __errno(), glibc uses TLS errno) --- */
 int *__errno(void) { return &errno; }
+
+/* --- stack canary guard --------------------------------------------------
+ * Bionic exports __stack_chk_guard and the x86_64 engine references it
+ * directly. aarch64 glibc exports it too, but x86_64 glibc does not (its
+ * stack protector reads the canary from %fs:40), so on x86_64 the symbol
+ * is unresolved at dlopen time. Provide it from the loader (exported via
+ * --export-dynamic); the exact value does not matter as long as it is
+ * stable for the life of the process, but randomise it like bionic does. */
+uintptr_t __stack_chk_guard = 0x9e3779b97f4a7c15ULL;
+
+__attribute__((constructor)) static void pbx_init_stack_chk_guard(void) {
+    uintptr_t v = 0;
+    if (getrandom(&v, sizeof(v), 0) == (ssize_t)sizeof(v) && v)
+        __stack_chk_guard = v;
+}
 
 /* --- bionic stderr/stdout/stdin array ------------------------------------
  * bionic: `stdin == &__sF[0]`, `stdout == &__sF[1]`, `stderr == &__sF[2]`,

@@ -31,8 +31,9 @@ case "$(uname -m)" in
 esac
 
 # --- build dependencies -----------------------------------------------------
-# The loader needs Wayland/X11/Freetype/Pulse; the embedded browser (GTK4 +
-# WebKitGTK 6.0) is optional - without it the client falls back to xdg-open.
+# The loader needs Wayland/X11/Freetype/Pulse and a JDK (CMake requires
+# jni.h under /usr/lib/jvm); the embedded browser (GTK4 + WebKitGTK 6.0)
+# is optional - without it the client falls back to xdg-open.
 have() { command -v "$1" >/dev/null 2>&1; }
 need_pkgconfig() { ! pkg-config --exists "$@" 2>/dev/null; }
 
@@ -44,6 +45,7 @@ if have pkg-config; then
     need_pkgconfig freetype2 && missing+=("freetype")
     need_pkgconfig libpulse-simple && missing+=("pulseaudio")
 fi
+ls /usr/lib/jvm/*/include/jni.h >/dev/null 2>&1 || missing+=("jdk")
 
 if [ "${#missing[@]}" -gt 0 ] && [ "${PBX_SKIP_APT:-0}" != "1" ] && have apt-get; then
     say "installing build dependencies (${missing[*]})"
@@ -52,7 +54,7 @@ if [ "${#missing[@]}" -gt 0 ] && [ "${PBX_SKIP_APT:-0}" != "1" ] && have apt-get
         git cmake build-essential pkg-config python3 \
         libwayland-dev wayland-protocols libx11-dev libfreetype-dev libpulse-dev \
         libgtk-4-dev libwebkitgtk-6.0-dev libsoup-3.0-dev \
-        xdg-utils
+        default-jdk-headless xdg-utils
 fi
 
 for tool in git cmake python3 pkg-config; do have "$tool" || die "missing $tool (install it, or rerun with PBX_SKIP_APT=1 after installing by hand)"; done
@@ -62,6 +64,7 @@ if have pkg-config; then
     pkg-config --exists freetype2 || die "missing libfreetype-dev"
     pkg-config --exists libpulse-simple || die "missing libpulse-dev"
 fi
+ls /usr/lib/jvm/*/include/jni.h >/dev/null 2>&1 || die "missing JDK (jni.h not found under /usr/lib/jvm - install default-jdk-headless)"
 
 # --- source tree ------------------------------------------------------------
 if [ -x "./pbx" ] && [ -d "./runtime" ]; then

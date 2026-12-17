@@ -98,8 +98,6 @@ def extract(apk_path: Path | None = None, force: bool = False) -> Path:
     for child in out.iterdir():
         if child.name != META_NAME:
             if child.is_dir():
-                import shutil
-
                 shutil.rmtree(child)
             else:
                 child.unlink()
