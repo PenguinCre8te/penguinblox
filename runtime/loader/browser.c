@@ -659,11 +659,14 @@ static int parse_start_url(const char *url, PbxJoinRequest *r) {
 }
 
 static int parse_join_link(const char *url, PbxJoinRequest *r) {
-    if (strncmp(url, "roblox://", 9) && strncmp(url, "robloxmobile://", 15))
-        return 0;
-    const char *q = strchr(url, '?');
-    if (!q) return 0;
-    parse_join_params(q + 1, r);
+    const char *target;
+    if (!strncmp(url, "roblox://", 9)) target = url + 9;
+    else if (!strncmp(url, "robloxmobile://", 15)) target = url + 15;
+    else return 0;
+    if (!strncmp(target, "experiences/start?", 18)) parse_join_params(target + 18, r);
+    else if (!strncmp(target, "games/start?", 12)) parse_join_params(target + 12, r);
+    else if (!strncmp(target, "placeId=", 8)) parse_join_params(target, r);
+    else return 0;
     return r->place_id > 0;
 }
 

@@ -3,11 +3,12 @@ Type=Application
 Name=PenguinBlox
 GenericName=Roblox Client for arm64 Linux
 Comment=Run the Roblox Android client natively on Linux
-Exec=penguinblox run
+Exec=penguinblox open %u
 TryExec=penguinblox
 Icon=penguinblox
 Terminal=false
 Categories=Game;
+MimeType=x-scheme-handler/roblox;x-scheme-handler/robloxmobile;
 Keywords=roblox;game;metaverse;
 # Matches the X11 WM_CLASS (res_class) the loader publishes, so the taskbar
 # groups the launcher with its window; Wayland shells match the app_id

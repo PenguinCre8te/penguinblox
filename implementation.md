@@ -142,11 +142,11 @@ directory.
   `xdg_toplevel.set_app_id("penguinblox")` and X11
   `WM_CLASS = penguinblox/PenguinBlox`, so the shell groups the window with the
   launcher. `Exec`/`TryExec` are rewritten to the absolute `$PREFIX/pbx` because
-  a desktop session does not reliably inherit `~/.local/bin`.
-* `penguinblox-roblox-scheme.desktop` — the handler for
-  `x-scheme-handler/roblox` and `x-scheme-handler/robloxmobile`, i.e.
-  `xdg-open 'roblox://experiences/start?placeId=…'` (and Roblox links in a
-  browser) run `penguinblox open %u`.
+  a desktop session does not reliably inherit `~/.local/bin`. The entry
+  advertises `x-scheme-handler/roblox` and `x-scheme-handler/robloxmobile` and
+  uses `penguinblox open %u`; without a URL, `open` starts the client normally.
+* `penguinblox-roblox-scheme.desktop` — a compatible hidden link handler for
+  existing desktop associations. New installs register `penguinblox.desktop`.
 
 `desktop-file-validate` accepts both entries. If `/usr/local/bin` is not
 writable without a password the `penguinblox` command is linked into
@@ -155,10 +155,14 @@ writable without a password the `penguinblox` command is linked into
 **`./pbx open <url>`** parses `roblox://experiences/start?placeId=…&gameId=…&
 gameInstanceId=…`, the legacy `roblox://placeId=…`, `robloxmobile://…` and
 `https://www.roblox.com/games/start?…` into the `PBX_JOIN_*` variables. If a
-client is already running, the URL is queued in the same `.join` request file
-`./pbx tap` uses and drained on the loader's main thread (the running window
-navigates, no second process); otherwise a new client boots straight into the
-join.
+client with the same data directory is already running, the URL is queued in
+the `.join` request file and drained on the loader's main thread; otherwise a
+new client boots straight into the join. Other Roblox-scheme links, such as
+`roblox://navigation/takeover?page=roblox-replay`, are delivered to the
+engine's `Linking.detectURL` message, matching Android's `LinkingProtocol`.
+Cold-start navigation links are held until the Home page becomes interactive.
+The engine must still support the requested destination; handing a link to it
+does not guarantee the page exists in this APK version.
 
 **A fresh install and `login`.** The app shell decides whether it is signed in
 from its own AppStorage mirror (`UserId`, `Username`, `DisplayName`,
@@ -1073,6 +1077,21 @@ read once at startup. In a subsequent unattended 40-second join, after loading,
 120-swap windows averaged roughly 16.7 ms with no >50 ms gaps; this does not
 yet prove the original walk-around stutter is gone. `PBX_DEBUG_TLS` still enables
 logging when set before launch.
+
+The later `microprofile-20261217-185828.x.html` showed 295–302 ms frames with
+`TimerTickerJob` running concurrently with lighting upload or present. A live
+CPU profile showed the same worker spending roughly 29% of sampled cycles in
+glibc `int_mallinfo`, called from the engine's Android `mallinfo` import. glibc
+walks and locks allocator arenas, so the operation grows more expensive as the
+heap fragments. There is also an ABI mismatch: Android's ten fields are
+`size_t`, whereas glibc's legacy `mallinfo` fields are `int`. At startup the
+loader rebinds **only the engine's** PLT entry to an Android-ABI function that
+reads `/proc/self/statm` instead. The returned `arena` and `uordblks` are an
+approximation of process anonymous resident memory, not exact glibc heap
+statistics; other fields are zero. Native glibc callers remain untouched.
+The loader logs `[mallinfo]` when this is installed. A short test no longer
+sampled `int_mallinfo` in the engine; long-session verification is still needed.
+`python3 -m unittest discover -s tests` checks the ABI and targeted rebinding.
 
 * **The engine's own matchmaking does not complete.** A join that names no
   server (`joinRequestType 2`) enters the game stage but never issues its join

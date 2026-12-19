@@ -23,6 +23,7 @@ volatile int pbx_want_quit = 0;
 
 int pbx_bootstrap(void *handle, int level, const char *version);
 int pbx_bootstrap_notify_surface(void *handle);
+int pbx_patch_engine_mallinfo(void *handle);
 /* libEGL shim: on-demand frame capture for `./pbx shot`. The utility drops
  * "<PBX_DUMP_FRAME>.request"; we hand the request to the shim and nudge the
  * pointer so the (otherwise idle) shell repaints. The shim is dlopen'd
@@ -149,7 +150,9 @@ static void poll_js_request(void) {
     if (n) pbx_browser_eval(text);
 }
 
-/* `./pbx open URL` / `xdg-open roblox://...`: the CLI drops the join URL in a
+static char pending_link[4096];
+
+/* `./pbx open URL` / `xdg-open roblox://...`: the CLI drops the URL in a
  * request file; the next loop iteration starts the game through the same path
  * the embedded page's deep link uses. When no loader is running the CLI
  * instead cold-starts one with PBX_JOIN_* (see pbx). */
@@ -172,8 +175,14 @@ static void poll_join_request(void) {
     while (n && (url[n - 1] == '\n' || url[n - 1] == '\r')) url[--n] = 0;
     if (n) {
         fprintf(stderr, "[join] open url: %s\n", url);
-        if (!pbx_browser_open_url(url))
-            fprintf(stderr, "[join] not a join link: %s\n", url);
+        if (!pbx_browser_open_url(url)) {
+            if (!strncmp(url, "roblox://", 9) || !strncmp(url, "robloxmobile://", 15)) {
+                snprintf(pending_link, sizeof pending_link, "%s", url);
+                fprintf(stderr, "[linking] queued app link\n");
+            } else {
+                fprintf(stderr, "[linking] unsupported URL\n");
+            }
+        }
     }
 }
 
@@ -362,6 +371,8 @@ int main(int argc, char **argv) {
         return 4;
     }
     fprintf(stderr, "[loader] libroblox.so loaded\n");
+    if (!pbx_patch_engine_mallinfo(handle))
+        fprintf(stderr, "[mallinfo] engine import not patched; allocator telemetry may stall\n");
     pbx_bootstrap_set_lib(handle);
     if (getenv("PBX_PRINT_BASE")) {
         Dl_info di;
@@ -376,6 +387,10 @@ int main(int argc, char **argv) {
         pbx_jni_report();
         return 5;
     }
+    pbx_linking_attach(handle);
+    const char *cold_link = getenv("PBX_OPEN_URL");
+    if (cold_link && *cold_link && strlen(cold_link) < sizeof pending_link)
+        snprintf(pending_link, sizeof pending_link, "%s", cold_link);
     pbx_jni_report();
 
     if (probe) {
@@ -439,6 +454,7 @@ int main(int argc, char **argv) {
             poll_js_request();
             poll_scan_request();
             poll_join_request();
+            if (pending_link[0] && pbx_linking_open(pending_link)) pending_link[0] = 0;
             int shot = shot_pending ? shot_pending() : 0;
             if (shot) {
                 pbx_input_nudge();

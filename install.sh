@@ -154,8 +154,8 @@ for d in penguinblox.desktop penguinblox-roblox-scheme.desktop; do
 done
 cp "$SRC/desktop/penguinblox.svg" "$XDG_DATA_HOME/icons/hicolor/scalable/apps/"
 if have xdg-mime; then
-    xdg-mime default penguinblox-roblox-scheme.desktop x-scheme-handler/roblox >/dev/null 2>&1 || true
-    xdg-mime default penguinblox-roblox-scheme.desktop x-scheme-handler/robloxmobile >/dev/null 2>&1 || true
+    xdg-mime default penguinblox.desktop x-scheme-handler/roblox >/dev/null 2>&1 || true
+    xdg-mime default penguinblox.desktop x-scheme-handler/robloxmobile >/dev/null 2>&1 || true
 fi
 if have update-desktop-database; then
     update-desktop-database "$XDG_DATA_HOME/applications" >/dev/null 2>&1 || true

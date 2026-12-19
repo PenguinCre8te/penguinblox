@@ -63,6 +63,7 @@ make                 # fetch -> extract -> patch -> build -> compat check
 ./pbx run --size 1600x900   # window size (default 1280x720)
 ./pbx join 1818             # boot straight into a place
 ./pbx open 'roblox://experiences/start?placeId=1818'   # what the scheme handler runs
+./pbx open 'roblox://navigation/takeover?page=roblox-replay'  # app navigation link
 ./pbx shot                  # save the current frame
 ./pbx tap 485,50            # click at window coordinates
 ./pbx type "hello"          # type into the focused field

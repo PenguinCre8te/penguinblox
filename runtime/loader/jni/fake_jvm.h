@@ -216,6 +216,9 @@ void pbx_debug_poke_flag(void *handle);
 /* Java-side platform for the engine's WebView message-bus protocol
  * (webview.c) - server list, purchases and other in-app browser pages. */
 void pbx_webview_init(void *handle);
+void pbx_linking_attach(void *handle);
+void pbx_linking_home_ready(void);
+int pbx_linking_open(const char *url);
 
 /* The "open it in the host browser" half of the WebView platform, shared with
  * the openNativeOverlay handler. PBX_WEBVIEW=embedded|external|log|off selects

@@ -1037,6 +1037,8 @@ static void impl_onDataModelNotification(JNIEnv *e, jobject self, const jvalue *
      * next boot is signed in; HOME_PAGE_INTERACTIVE repeats it in case the jar
      * is filled slightly later. */
     char *kind = pbx_jstring_dup((jstring)a[0].l);
+    if (kind && strcmp(kind, "HOME_PAGE_INTERACTIVE") == 0)
+        pbx_linking_home_ready();
     if (kind && (strcmp(kind, "DID_LOG_IN") == 0 ||
                  strcmp(kind, "HOME_PAGE_INTERACTIVE") == 0))
         pbx_browser_request_persist();

@@ -5,7 +5,7 @@
   ./pbx login [COOKIE]       store a .ROBLOSECURITY session for the next run
   ./pbx logout               forget the stored session
   ./pbx run [-- args...]     build the loader window and start the engine
-  ./pbx open <roblox://...>  join the experience a Roblox link names (xdg-open)
+  ./pbx open [roblox://...]  open the client or handle a Roblox link (xdg-open)
   ./pbx server <placeId>     print a public server id for a place (Play button)
   ./pbx shot [out.png]       grab the running window's current frame
   ./pbx join <placeId>       start a game directly (skip the UI)
@@ -940,17 +940,25 @@ def parse_join_url(url: str) -> dict[str, str]:
       robloxmobile://...
       https://www.roblox.com/games/start?placeId=..&gameInstanceId=..
     """
-    from urllib.parse import parse_qs, unquote, urlparse
+    from urllib.parse import parse_qs, urlparse
 
-    u = urlparse(url.strip())
+    if not url or len(url.encode("utf-8")) > 4095 or any(ord(c) < 32 or ord(c) == 127 for c in url):
+        raise SystemExit("open: invalid or oversized URL")
+    u = urlparse(url)
     if u.scheme in ("roblox", "robloxmobile"):
+        if not u.netloc:
+            raise SystemExit("open: Roblox link has no destination")
         # roblox://experiences/start?x=y -> path "experiences/start", query "x=y";
         # roblox://placeId=123          -> netloc "placeId", no query at all.
         query = u.query
         if not query and u.netloc and "=" in u.netloc:
             query = u.netloc
+        elif (u.netloc + u.path).lower().strip("/") not in ("experiences/start", "games/start"):
+            return {}  # navigation and other app links go to Linking.detectURL
         params = {k: v[0] for k, v in parse_qs(query).items()}
-    elif u.scheme in ("http", "https") and "roblox.com/" in (u.netloc + u.path):
+    elif (u.scheme in ("http", "https") and u.hostname and
+          (u.hostname == "roblox.com" or u.hostname.endswith(".roblox.com")) and
+          u.path in ("/games/start", "/experiences/start")):
         params = {k: v[0] for k, v in parse_qs(u.query).items()}
     else:
         raise SystemExit(
@@ -969,14 +977,36 @@ def parse_join_url(url: str) -> dict[str, str]:
     }
     env = {}
     for key, env_name in mapping.items():
-        value = unquote(params.get(key, "")).strip()
+        value = params.get(key, "").strip()
         if value:
             env[env_name] = value
     return env
 
 
+def running_loader() -> bool:
+    """Find a PenguinBlox loader using this data directory, not any `Main`."""
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            # Rebuilding replaces the loader inode; Linux appends " (deleted)"
+            # to a still-running executable's symlink in that case.
+            exe = Path(os.readlink(proc / "exe").removesuffix(" (deleted)"))
+            if exe.name != "loader":
+                continue
+            environ = dict(part.split(b"=", 1) for part in
+                           (proc / "environ").read_bytes().split(b"\0") if b"=" in part)
+            data = os.fsdecode(environ.get(b"PBX_DATA_DIR", b""))
+            root = os.fsdecode(environ.get(b"PBX_ROOT", b""))
+            if data and root and Path(data).resolve() == DATA.resolve() and exe == (Path(root) / "workspace/bin/loader").resolve():
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
 def step_open(args: list[str]) -> None:
-    """`./pbx open <url>`: join the experience a Roblox link names.
+    """`./pbx open [url]`: open the client or handle a Roblox link.
 
     This is what the desktop's `roblox://` scheme handler runs (install.sh
     registers it with xdg-open), so clicking a server/friend link anywhere on
@@ -986,6 +1016,9 @@ def step_open(args: list[str]) -> None:
     request file, drained on the main thread like ./pbx tap); otherwise a new
     client boots straight into the join, like `./pbx join`.
     """
+    if not args:
+        step_run([], probe=False)
+        return
     if len(args) != 1:
         raise SystemExit("open: usage: ./pbx open <roblox://...>")
     url = args[0]
@@ -998,19 +1031,34 @@ def step_open(args: list[str]) -> None:
         env.update(extra)
         if extra.get("PBX_JOIN_GAME_INSTANCE"):
             url = with_instance(url, extra["PBX_JOIN_GAME_INSTANCE"])
-    running = subprocess.run(["pgrep", "-x", "Main"], capture_output=True).returncode == 0
+    running = running_loader()
     if running:
         request = Path(str(shot_base()) + ".join")
         ensure_dir(request.parent)
-        request.write_text(url + "\n")
+        # Do not expose a partially written URL to the loader's polling loop.
+        import tempfile
+        with tempfile.NamedTemporaryFile(mode="w", dir=request.parent,
+                                         prefix=".pbx-link-", delete=False) as f:
+            tmp = Path(f.name)
+            try:
+                f.write(url + "\n")
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+        try:
+            os.replace(tmp, request)
+        finally:
+            tmp.unlink(missing_ok=True)
         print(f"open: handed to the running client: {url}")
         return
-    os.environ.update(env)
-    if "PBX_JOIN_PLACE" not in os.environ:
+    if env and "PBX_JOIN_PLACE" not in env:
         # A gameInstanceId-only link: the engine can resolve the place from the
         # instance, but our join path needs a place id to arm StartGameParams.
         raise SystemExit("open: link has a gameInstanceId but no placeId; "
                          "use the full games/start link")
+    os.environ.update(env)
+    if not env:
+        os.environ["PBX_OPEN_URL"] = url
     print(f"open: starting the client for {url}")
     step_run([], probe=False)
 
