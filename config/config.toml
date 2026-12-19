@@ -4,9 +4,13 @@
 # Source priority: local files matching `local_glob` -> apkmirror_url -> apkmirror scrape
 # -> environment variable PBX_APK_URL.
 local_glob = "com.roblox.client_*"
-apkmirror_url = "https://www.apkmirror.com/apk/roblox-corporation/roblox/roblox-2-682-1541-release/roblox-2-682-1541-android-apk-download/download/?key=c46e76c231ad896cffecbec3d6209d2689bbb2a4"
-# APKM detail page used to refresh the expiring download key above.
-apkmirror_page_url = "https://www.apkmirror.com/apk/roblox-corporation/roblox/roblox-2-682-1541-release/roblox-2-682-1541-android-apk-download/"
+# No direct apkmirror_url: download keys expire, and the old 2.682.1541 pin
+# was far behind current Roblox (2.750.2046 on 2026-12-17). The scrape
+# below resolves a fresh key from the pinned release page.
+# Pinned release page the scrape resolves a fresh download key from.
+# Bump this when a newer build is verified to boot; 2.748.1527 was the
+# newest APKMirror release page verified on 2026-12-19.
+apkmirror_page_url = "https://www.apkmirror.com/apk/roblox-corporation/roblox/roblox-2-748-1527-release/roblox-2-748-1527-android-apk-download/"
 # Scrape fallback: APKMirror release listing for the package.
 apkmirror_package = "roblox"
 user_agent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
