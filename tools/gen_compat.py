@@ -95,52 +95,68 @@ def resolve_needed(name: str) -> Path | None:
 
 
 def needed_by_patched() -> set[str]:
+    """DT_NEEDED names of the patched libs, read via PT_DYNAMIC.
+
+    The patcher zeroes the section-header table on purpose (see
+    patch_elf.unpack_android_rela), so a section-based scan finds nothing
+    and compat silently skips aliases the loader needs at dlopen time —
+    e.g. libGLESv2.so, which Roblox 2.750 links directly. Program headers
+    survive patching, so walk those instead.
+    """
     import struct
 
     needed: set[str] = set()
     for d in PATCHED_ABI_DIRS:
         for so in sorted(d.glob("*.so")):
             data = so.read_bytes()
-            # ELF64 header
-            e_shoff = struct.unpack_from("<Q", data, 40)[0]
-            e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
-            shoff = e_shoff
-            sections = []
-            for i in range(e_shnum):
-                off = shoff + i * e_shentsize
-                sh_name, sh_type = struct.unpack_from("<II", data, off)
-                sh_offset, sh_size, sh_link = struct.unpack_from(
-                    "<QQI", data, off + 24
+            if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2:
+                continue  # not ELF64
+            e_phoff = struct.unpack_from("<Q", data, 32)[0]
+            e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+            loads = []  # (vaddr, offset, filesz) for vaddr -> file offset
+            dynamic = None  # (offset, filesz)
+            for i in range(e_phnum):
+                off = e_phoff + i * e_phentsize
+                p_type = struct.unpack_from("<I", data, off)[0]
+                p_offset, p_vaddr, _p_paddr, p_filesz = struct.unpack_from(
+                    "<QQQQ", data, off + 8
                 )
-                sh_entsize = struct.unpack_from("<Q", data, off + 56)[0]
-                sections.append(
-                    (sh_name, sh_type, sh_offset, sh_size, sh_link, sh_entsize)
-                )
-            # section name string table
-            _, sh_type, sh_offset, sh_size, sh_link, _ = sections[e_shstrndx]
-            shstr = data[sh_offset:sh_offset + sh_size]
-            dyn = dynstr = None
-            for sh_name, sh_type, off, size, _link, _entsz in sections:
-                nm = shstr[sh_name:shstr.find(b"\x00", sh_name)]
-                if nm == b".dynamic" and sh_type == 6:
-                    dyn = (off, size)
-                elif nm == b".dynstr" and sh_type == 3:
-                    dynstr = (off, size)
-            if not dyn or not dynstr:
+                if p_type == 1:  # PT_LOAD
+                    loads.append((p_vaddr, p_offset, p_filesz))
+                elif p_type == 2:  # PT_DYNAMIC
+                    dynamic = (p_offset, p_filesz)
+            if not dynamic:
                 continue
-            strtab = data[dynstr[0]:dynstr[0] + dynstr[1]]
-            off, size = dyn
+
+            def v2o(vaddr: int) -> int | None:
+                for v, o, sz in loads:
+                    if v <= vaddr < v + sz:
+                        return o + (vaddr - v)
+                return None
+
+            entries = []
+            strtab_vaddr = None
+            off, size = dynamic
             pos = off
             while pos < off + size:
                 tag, val = struct.unpack_from("<QQ", data, pos)
                 pos += 16
                 if tag == 0:  # DT_NULL
                     break
+                entries.append((tag, val))
+                if tag == 5:  # DT_STRTAB
+                    strtab_vaddr = val
+            if strtab_vaddr is None:
+                continue
+            strtab_off = v2o(strtab_vaddr)
+            if strtab_off is None:
+                continue
+            for tag, val in entries:
                 if tag == 1:  # DT_NEEDED
-                    end = strtab.find(b"\x00", val)
-                    needed.add(strtab[val:end].decode())
+                    start = strtab_off + val
+                    end = data.find(b"\x00", start)
+                    needed.add(data[start:end].decode())
     return needed
-
 
 def run() -> int:
     if not BUILD_SHIMS.is_dir():

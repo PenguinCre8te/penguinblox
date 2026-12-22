@@ -225,6 +225,16 @@ int ALooper_pollOnce(int timeoutMillis, int *outFd, int *outEvents, void **outDa
     return ALOOPER_POLL_WAKE;
 }
 
+/* Android NDK: wake a looper blocked in pollOnce/pollAll. The engine
+ * (2.750+) references this directly; it is the same eventfd poke the
+ * loader uses for its own main loop. */
+void ALooper_wake(ALooper *l) {
+    if (!l || l->wake_fd < 0) return;
+    uint64_t one = 1;
+    ssize_t ignore = write(l->wake_fd, &one, sizeof one);
+    (void)ignore;
+}
+
 /* Exported for the loader's main loop. */
 void pbx_looper_wake_main(void) {
     ALooper *l = ALooper_forThread();

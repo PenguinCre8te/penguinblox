@@ -53,6 +53,7 @@ if [ "${#missing[@]}" -gt 0 ] && [ "${PBX_SKIP_APT:-0}" != "1" ] && have apt-get
     sudo apt-get install -y -qq \
         git cmake build-essential pkg-config python3 \
         libwayland-dev wayland-protocols libx11-dev libfreetype-dev libpulse-dev \
+        libegl1 libgles2 \
         libgtk-4-dev libwebkitgtk-6.0-dev libsoup-3.0-dev \
         default-jdk-headless xdg-utils
 fi

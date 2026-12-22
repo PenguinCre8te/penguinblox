@@ -234,3 +234,63 @@ media_status_t AMediaCodec_releaseOutputBuffer(AMediaCodec *c, size_t idx, int r
     (void)c; (void)idx; (void)render;
     return AMEDIA_OK;
 }
+
+/* ---- 2.750+: codec-by-name + camera image reader surface ----
+ * The engine now references these directly. There is no Android codec or
+ * camera pipeline on this host, so creation fails gracefully (same policy
+ * as AMediaCodec above) and the engine falls back to no-video/no-camera.
+ * The acquire/release/delete entry points stay safe no-ops in case a
+ * partially constructed object is ever handed back. */
+
+AMediaCodec *AMediaCodec_createCodecByName(const char *name) {
+    (void)name;
+    codec_warn("createCodecByName");
+    return NULL;
+}
+
+typedef struct AImageReader AImageReader;
+typedef struct AImage AImage;
+typedef struct AHardwareBuffer AHardwareBuffer;
+
+media_status_t AImageReader_newWithUsage(int32_t width, int32_t height,
+                                         int32_t format, int32_t max_images,
+                                         uint64_t usage, AImageReader **reader) {
+    (void)width; (void)height; (void)format; (void)max_images; (void)usage;
+    if (reader) *reader = NULL;
+    codec_warn("AImageReader_newWithUsage");
+    return AMEDIA_ERROR_UNSUPPORTED;
+}
+
+void AImageReader_delete(AImageReader *reader) { (void)reader; }
+
+media_status_t AImageReader_getWindow(AImageReader *reader,
+                                      ANativeWindow **window) {
+    (void)reader;
+    if (window) *window = NULL;
+    return AMEDIA_ERROR_UNSUPPORTED;
+}
+
+media_status_t AImageReader_acquireNextImage(AImageReader *reader,
+                                             AImage **image) {
+    (void)reader;
+    if (image) *image = NULL;
+    return AMEDIA_ERROR_UNSUPPORTED;
+}
+
+void AImage_delete(AImage *image) { (void)image; }
+
+media_status_t AImage_getHardwareBuffer(AImage *image,
+                                        AHardwareBuffer **buffer) {
+    (void)image;
+    if (buffer) *buffer = NULL;
+    return AMEDIA_ERROR_UNSUPPORTED;
+}
+
+media_status_t AImage_getTimestamp(AImage *image, int64_t *timestamp_ns) {
+    (void)image;
+    if (timestamp_ns) *timestamp_ns = 0;
+    return AMEDIA_ERROR_UNSUPPORTED;
+}
+
+void AHardwareBuffer_acquire(AHardwareBuffer *buffer) { (void)buffer; }
+void AHardwareBuffer_release(AHardwareBuffer *buffer) { (void)buffer; }

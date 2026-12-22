@@ -27,7 +27,7 @@ plays game audio through PulseAudio.
   `libwebkitgtk-6.0-dev`, `libsoup-3.0-dev` (without them the client falls
   back to `xdg-open`)
 * optional, for `./pbx shot`: ImageMagick (`convert`)
-* an EGL/GLES driver (Mesa is fine)
+* an EGL/GLES driver (Mesa is fine; `libegl1` + `libgles2` on Debian/Ubuntu)
 * Wayland (preferred) or X11 (`libX11` + Xwayland or a real X server)
 
 ## Install
@@ -81,13 +81,19 @@ window, which is a quick smoke test before `./pbx run`.
 
 ## Verified on x86_64
 
-Verified 2026-12-17 on x86_64 Ubuntu 24.04 (GCC 13.3, Mesa llvmpipe, no GPU)
-with the Roblox APK **2.742.1059-3222**:
+Verified 2026-12-22 on x86_64 Ubuntu 24.04 (GCC 13.3, Mesa llvmpipe, no GPU)
+with the Roblox APK **2.750.2046-25104** (base + `config.x86_64` split):
 
-* `./pbx build` succeeds, `./pbx check` passes (1,047 undefined symbols,
+* `./pbx build` succeeds, `./pbx check` passes (1,065 undefined symbols,
   0 unresolved), and `./pbx probe` passes.
 * `./pbx run` boots to the signed-out Roblox landing page (Create Account /
   Sign In). Logging in still needs `./pbx login` with your own session.
+
+2.750 links `libGLESv2.so` directly and references `ALooper_wake`,
+`AMediaCodec_createCodecByName` and the `AImageReader`/`AImage`/
+`AHardwareBuffer` surface, so the shims provide those (codec/camera
+creation fails gracefully) and `tools/gen_compat.py` aliases
+`libGLESv2.so` to Mesa's `libGLESv2.so.2` in the compat dir.
 
 One x86_64-specific detail: Bionic exports `__stack_chk_guard` and the
 x86_64 engine references it directly, but x86_64 glibc does not export it
