@@ -97,7 +97,7 @@ def extract(apk_path: Path | None = None, force: bool = False) -> Path:
     # Clean stale ABIs/files from previous versions.
     for child in out.iterdir():
         if child.name != META_NAME:
-            if child.is_dir():
+            if child.is_dir() and not child.is_symlink():
                 shutil.rmtree(child)
             else:
                 child.unlink()

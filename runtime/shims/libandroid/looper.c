@@ -236,10 +236,4 @@ void ALooper_wake(ALooper *l) {
 }
 
 /* Exported for the loader's main loop. */
-void pbx_looper_wake_main(void) {
-    ALooper *l = ALooper_forThread();
-    if (!l) return;
-    uint64_t one = 1;
-    ssize_t ignore = write(l->wake_fd, &one, sizeof one);
-    (void)ignore;
-}
+void pbx_looper_wake_main(void) { ALooper_wake(ALooper_forThread()); }

@@ -15,12 +15,17 @@
 # Environment:
 #   PBX_PREFIX      install prefix            (default /opt/penguinblox)
 #   PBX_BUILD_DIR   where to clone/build      (default ~/.cache/penguinblox-src)
+#   PBX_APK_FILE    manually downloaded Roblox APK/APKM
 #   PBX_SKIP_APT=1  do not apt-get install missing build dependencies
 set -euo pipefail
 
 PREFIX="${PBX_PREFIX:-/opt/penguinblox}"
 BUILD_DIR="${PBX_BUILD_DIR:-$HOME/.cache/penguinblox-src}"
 REPO="https://github.com/PenguinCre8te/penguinblox.git"
+if [ -n "${PBX_APK_FILE:-}" ]; then
+    PBX_APK_FILE="$(realpath "$PBX_APK_FILE")"
+    export PBX_APK_FILE
+fi
 
 say() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 die() { printf 'install: %s\n' "$*" >&2; exit 1; }

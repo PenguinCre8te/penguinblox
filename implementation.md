@@ -90,8 +90,14 @@ or directly:
 ./pbx status | clean
 ```
 
-The APK is fetched via the APKMirror URL in `config/config.toml`, then by scraping
-the APKMirror release page for a fresh key, then from `$PBX_APK_URL`.
+Download a Roblox APK/APKM manually and place it in the checkout, or set
+`PBX_APK_FILE` to its path. `./pbx all` selects and prepares it; no APK is
+downloaded automatically.
+
+Roblox 2.751.1590 (Samsung Galaxy APK, arm64) reached Home with an existing
+session in a 35-second run. Android image-reader and hardware codec creation
+remain unsupported by the Linux media shim; they fail rather than providing
+video decoding. The WebView subsystem hook is specific to verified builds.
 
 ### Requirements
 
@@ -858,10 +864,7 @@ The file contents:
 
 ```toml
 [apk]
-local_glob      = "com.roblox.client_*.apk"  # used if present in the repo root
-apkmirror_url   = "…"                        # direct download URL (1 h key)
-apkmirror_package = "roblox"                 # scrape fallback
-user_agent      = "…"
+# APK selection uses PBX_APK_FILE or a manually downloaded file in the checkout.
 
 [runtime]
 abis           = ["arm64-v8a"]

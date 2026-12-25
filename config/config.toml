@@ -1,20 +1,7 @@
 # PenguinBlox configuration
 
 [apk]
-# Source priority: local files matching `local_glob` -> apkmirror_url -> apkmirror scrape
-# -> environment variable PBX_APK_URL.
-local_glob = "com.roblox.client_*"
-# No direct apkmirror_url: download keys expire, and the old 2.682.1541 pin
-# was far behind current Roblox (2.750.2046 on 2026-12-17). The scrape
-# below resolves a fresh key from the pinned release page.
-# Pinned release page the scrape resolves a fresh download key from.
-# 2.750.2046 is the newest APKMirror phone release (uploaded 2026-12-15,
-# universal bundle including x86_64), verified on APKMirror on 2026-12-22.
-# Boot-verified on x86_64 (signed-out landing page) on 2026-12-22.
-apkmirror_page_url = "https://www.apkmirror.com/apk/roblox-corporation/roblox/roblox-2-750-2046-release/roblox-2-750-2046-android-apk-download/"
-# Scrape fallback: APKMirror release listing for the package.
-apkmirror_package = "roblox"
-user_agent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+# Download an APK/APKM manually; use PBX_APK_FILE or put it in the checkout.
 
 [runtime]
 # Which ABIs to extract from the APK (first is the one we run).

@@ -82,6 +82,7 @@ static int g_late_inited;
 static void (*g_sig_fn)(JNIEnv *, jclass, jstring);
 static volatile unsigned char *g_flag_a, *g_flag_b;
 static unsigned char *g_base;
+static uintptr_t g_protocol_getter_offset;
 
 /* Handle on RBX::Subsystem<RBX::IWebViewProtocol> (see pbx_keep_protocol). */
 static void *g_protocol_handle;
@@ -121,8 +122,8 @@ static void pbx_call_sret(void *sret, void (*fn)(void)) {
  * grab one here and never release it. That keeps the core (and its platform)
  * alive for the lifetime of the process. */
 static void pbx_keep_protocol(void) {
-    if (g_protocol_handle || !g_base) return;
-    pbx_call_sret(&g_protocol_handle, (void (*)(void))(g_base + 0x235be7c));
+    if (g_protocol_handle || !g_base || !g_protocol_getter_offset) return;
+    pbx_call_sret(&g_protocol_handle, (void (*)(void))(g_base + g_protocol_getter_offset));
     WL("holding Subsystem<IWebViewProtocol> handle %p\n", g_protocol_handle);
 }
 
@@ -642,10 +643,21 @@ void pbx_webview_init(void *handle) {
         if (dlinfo(handle, RTLD_DI_LINKMAP, &lm) == 0 && lm) {
             unsigned char *base = (unsigned char *)lm->l_addr;
             g_base = base;
-            g_flag_a = base + 0x6c638a8;
-            g_flag_b = base + 0x6c638e0;
-            WL("webview flags present (a=%d b=%d)\n",
-               (int)*g_flag_a, (int)*g_flag_b);
+#if defined(__aarch64__)
+            void *init = dlsym(handle, "Java_com_roblox_protocols_webview_WebViewProtocol_initializeAndroidWebViewProtocol");
+            uintptr_t offset = init ? (uintptr_t)init - (uintptr_t)base : 0;
+            if (offset == 0x2bdc9b4) {
+                g_protocol_getter_offset = 0x235be7c;
+                g_flag_a = base + 0x6c638a8;
+                g_flag_b = base + 0x6c638e0;
+            } else if (offset == 0x2263748) {
+                g_protocol_getter_offset = 0x209b830;
+            } else if (offset == 0x22a4a90) {
+                g_protocol_getter_offset = 0x20de470;
+            } else {
+                WL("unknown engine build; version-specific webview hooks disabled\n");
+            }
+#endif
         }
     }
     if (getenv("PBX_WEBVIEW") && strcmp(getenv("PBX_WEBVIEW"), "off") == 0) {

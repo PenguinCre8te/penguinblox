@@ -43,7 +43,7 @@ scheme handler. All per-user state goes to `~/.local/share/penguinblox`,
 `~/.cache/penguinblox` and `~/.config/penguinblox`. There is also a one-liner:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/PenguinCre8te/penguinblox/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/PenguinCre8te/penguinblox/main/install.sh | PBX_APK_FILE="$HOME/Downloads/roblox.apk" bash
 ```
 
 After that `penguinblox login`, `penguinblox run` and `penguinblox open <url>`
@@ -52,6 +52,7 @@ work from anywhere, and Roblox links open in PenguinBlox.
 ## Build and run
 
 ```sh
+# First download a Roblox APK/APKM for your architecture into the checkout.
 make                 # fetch -> extract -> patch -> build -> compat check
 ./pbx login          # store a .ROBLOSECURITY session (one time)
 ./pbx run            # open the client window
@@ -114,16 +115,11 @@ LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1280x720x24" ./pbx run
 This boots and renders through Mesa's llvmpipe (OpenGL ES 3.2), but expect it
 to be slow in-game without a GPU.
 
-## If APK fetching is blocked
+## Roblox APK
 
-`./pbx fetch` tries, in order: a local APK in the repository root matching
-`com.roblox.client_*`, the configured APKMirror download URL, an APKMirror
-scrape, then `$PBX_APK_URL`. Some networks get a Cloudflare 403 from
-APKMirror, in which case fetch fails even though the URL is correct.
-
-Workaround: download the APK yourself, verify it is genuinely signed by
+Download the APK or APKM yourself, verify it is genuinely signed by
 Roblox Corporation (for example with `apksigner verify --print-certs`) and
-that its published hashes match, then place it in the repository root as
-`com.roblox.client_<version>_x86_64.apk` (matching your configured ABI) and
-run `./pbx fetch` again — it will adopt the local file. The APK is only ever
-read, never modified.
+that its published hashes match. Place it in the repository root with its
+`com.roblox.client...` filename, or set `PBX_APK_FILE` to its path. Run
+`./pbx all` to select and prepare it; `./pbx build` alone does not update the
+APK. Automatic downloads are not supported. The original APK is never modified.

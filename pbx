@@ -93,11 +93,22 @@ def step_build() -> None:
     build = resolve("build")
     src = resolve("runtime")
     jobs = str(os.cpu_count() or 4)
-    subprocess.run(["cmake", "-S", str(src), "-B", str(build)], check=True)
+    env = os.environ.copy()
+    cmake_args = ["cmake", "-S", str(src), "-B", str(build)]
+    # Conda's compiler uses its own sysroot and cannot build against the host
+    # Wayland/GTK libraries. Honour an explicit CC, otherwise use the host tools.
+    conda = env.get("CONDA_PREFIX")
+    if conda and not env.get("CC") and Path("/usr/bin/cc").exists():
+        env["PATH"] = os.pathsep.join(
+            p for p in env.get("PATH", "").split(os.pathsep)
+            if not p.startswith(conda.rstrip("/") + "/")
+        )
+        cmake_args.append("-DCMAKE_C_COMPILER=/usr/bin/cc")
+    subprocess.run(cmake_args, check=True, env=env)
     subprocess.run(
         ["cmake", "--build", str(build), "-j", jobs],
         check=True,
-        env={**os.environ},
+        env=env,
     )
 
 

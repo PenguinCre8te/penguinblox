@@ -38,6 +38,7 @@ int *__errno(void) { return &errno; }
  * is unresolved at dlopen time. Provide it from the loader (exported via
  * --export-dynamic); the exact value does not matter as long as it is
  * stable for the life of the process, but randomise it like bionic does. */
+#if defined(__x86_64__)
 uintptr_t __stack_chk_guard = 0x9e3779b97f4a7c15ULL;
 
 __attribute__((constructor)) static void pbx_init_stack_chk_guard(void) {
@@ -45,6 +46,7 @@ __attribute__((constructor)) static void pbx_init_stack_chk_guard(void) {
     if (getrandom(&v, sizeof(v), 0) == (ssize_t)sizeof(v) && v)
         __stack_chk_guard = v;
 }
+#endif
 
 /* --- bionic stderr/stdout/stdin array ------------------------------------
  * bionic: `stdin == &__sF[0]`, `stdout == &__sF[1]`, `stderr == &__sF[2]`,

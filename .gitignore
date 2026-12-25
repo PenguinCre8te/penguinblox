@@ -28,6 +28,7 @@ compile_commands.json
 
 # APKs (large binaries: fetched, extracted, or hand-placed) 
 *.apk
+*.apkm
 
 #Engine scratch / caches (created at runtime)
 /http/
